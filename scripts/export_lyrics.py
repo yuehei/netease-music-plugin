@@ -76,7 +76,12 @@ def resolve_track(library: Path, rel_path: str):
     rel = Path(rel_path)
     if rel.is_absolute() or ".." in rel.parts:
         return None
-    return library / rel
+    try:
+        track = (library / rel).resolve()
+        track.relative_to(library.resolve())
+    except (ValueError, OSError, RuntimeError):
+        return None
+    return track
 
 
 def lyric_text(entry: dict, include_translated: bool) -> str:
@@ -89,6 +94,9 @@ def lyric_text(entry: dict, include_translated: bool) -> str:
 def write_lrc(track: Path, text: str, force: bool, dry_run: bool):
     """在音频文件同目录写同名 .lrc，返回 'written' / 'skipped' / 'failed'。"""
     lrc = track.with_suffix(".lrc")
+    if lrc.is_symlink():
+        print("拒绝通过符号链接写入歌词", file=sys.stderr)
+        return "failed"
     if lrc.exists() and not force:
         return "skipped"
     if dry_run:

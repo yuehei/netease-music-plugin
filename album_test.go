@@ -203,8 +203,8 @@ var _ = Describe("album", func() {
 			albumResp.Album.Description = "「范特西」  专辑\n第二段"
 			mockHTTPJSON("/album?id=18915", albumResp)
 
-			desc, ok := fetchAlbumDescription(18915)
-			Expect(ok).To(BeTrue())
+			desc, err := fetchAlbumDescription(18915)
+			Expect(err).NotTo(HaveOccurred())
 			Expect(desc).To(Equal("「范特西」 专辑\n第二段"))
 		})
 
@@ -212,16 +212,16 @@ var _ = Describe("album", func() {
 			mockAPIConfig()
 			mockHTTPJSON("/album?id=18915", neteaseAlbumDetailResponse{Code: 404})
 
-			_, ok := fetchAlbumDescription(18915)
-			Expect(ok).To(BeFalse())
+			_, err := fetchAlbumDescription(18915)
+			Expect(err).To(HaveOccurred())
 		})
 
 		It("reports failure when the request errors", func() {
 			mockAPIConfig()
 			host.HTTPMock.On("Send", mock.Anything).Return(&host.HTTPResponse{StatusCode: 500, Body: []byte("err")}, nil)
 
-			_, ok := fetchAlbumDescription(18915)
-			Expect(ok).To(BeFalse())
+			_, err := fetchAlbumDescription(18915)
+			Expect(err).To(HaveOccurred())
 		})
 	})
 })

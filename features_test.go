@@ -85,17 +85,16 @@ var _ = Describe("version-aware song lookup", func() {
 })
 
 var _ = Describe("mirror recovery and paged albums", func() {
-	It("skips unhealthy mirrors and probes one when all are cooling down", func() {
-		host.CacheMock.On("Has", "mirror:a").Return(true, nil)
-		host.CacheMock.On("Has", "mirror:b").Return(false, nil)
-		host.CacheMock.On("Has", "mirror:c").Return(true, nil)
-		Expect(healthyEndpoints([]string{"a", "b"})).To(Equal([]string{"b"}))
-		Expect(healthyEndpoints([]string{"a", "c"})).To(HaveLen(1))
+	It("skips unhealthy mirrors and probes one when all faults are transient", func() {
+		host.CacheMock.ExpectedCalls = nil
+		host.CacheMock.On("GetInt", mirrorKey("a")).Return(int64(0), true, nil)
+		host.CacheMock.On("GetInt", mirrorKey("b")).Return(int64(0), false, nil)
+		host.CacheMock.On("GetInt", mirrorKey("c")).Return(int64(0), true, nil)
+		Expect(planMirrors([]string{"a", "b"}, 1).ready).To(Equal([]string{"b"}))
+		Expect(planMirrors([]string{"a", "c"}, 1).ready).To(HaveLen(1))
 	})
 	It("shares a temporary failure and still tries a second mirror", func() {
 		host.ConfigMock.On("Get", configAPIEndpoints).Return("https://a\nhttps://b", true)
-		host.CacheMock.On("Has", mock.Anything).Return(false, nil)
-		host.CacheMock.On("SetInt", mock.Anything, int64(1), int64(60)).Return(nil)
 		host.CacheMock.On("Remove", mock.Anything).Return(nil)
 		host.HTTPMock.On("Send", mock.Anything).Return(&host.HTTPResponse{StatusCode: 503}, nil).Once()
 		host.HTTPMock.On("Send", mock.Anything).Return(&host.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":200}`)}, nil).Once()

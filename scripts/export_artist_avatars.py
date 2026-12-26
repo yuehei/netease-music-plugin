@@ -35,6 +35,7 @@ import sqlite3
 import sys
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 from pathlib import Path
 
 # 与插件 buildImageList 的尺寸无关：这里取原图 URL，扩展名优先由
@@ -110,15 +111,23 @@ def load_artist_mappings(db_path: Path):
     return mappings
 
 
+def valid_http_url(url):
+    try:
+        parts = urlsplit(url)
+        return parts.scheme in ("http", "https") and bool(parts.hostname) and parts.username is None
+    except (TypeError, ValueError):
+        return False
+
+
 def fetch_artist_detail(api_base: str, artist_id: int):
     """请求 /artist/detail，返回 data.artist 字典；失败返回 None。"""
     url = f"{api_base}/artist/detail?id={artist_id}"
-    req = urllib.request.Request(url, headers={"User-Agent": "netease-music-plugin/export-avatars"})
     try:
+        req = urllib.request.Request(url, headers={"User-Agent": "netease-music-plugin/export-avatars"})
         with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
             body = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, UnicodeDecodeError, json.JSONDecodeError) as e:
-        print(f"  请求失败 artistId={artist_id}: {e}", file=sys.stderr)
+    except (urllib.error.URLError, TimeoutError, ValueError) as e:
+        print(f"  请求失败 artistId={artist_id}: {type(e).__name__}", file=sys.stderr)
         return None
     if body.get("code") != 200:
         print(f"  跳过 artistId={artist_id}：接口返回 code={body.get('code')}", file=sys.stderr)
@@ -129,13 +138,15 @@ def fetch_artist_detail(api_base: str, artist_id: int):
 
 def download_image(url: str):
     """下载图片，返回 (bytes, 扩展名)；失败返回 None。"""
-    req = urllib.request.Request(url, headers={"User-Agent": "netease-music-plugin/export-avatars"})
+    if not isinstance(url, str) or not valid_http_url(url):
+        return None
     try:
+        req = urllib.request.Request(url, headers={"User-Agent": "netease-music-plugin/export-avatars"})
         with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
             data = resp.read()
             content_type = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-    except (urllib.error.URLError, TimeoutError) as e:
-        print(f"  下载失败 {url}: {e}", file=sys.stderr)
+    except (urllib.error.URLError, TimeoutError, ValueError) as e:
+        print(f"  下载失败：{type(e).__name__}", file=sys.stderr)
         return None
     ext = CONTENT_TYPE_EXT.get(content_type)
     if ext is None:
@@ -177,6 +188,8 @@ def main():
     args = parse_args()
     db_path = Path(args.db).expanduser()
     api_base = args.api.strip().rstrip("/")
+    if not valid_http_url(api_base) or "?" in api_base or "#" in api_base:
+        sys.exit("请填写不含账号、查询参数或片段的 HTTP(S) API 地址")
     output = Path(args.output).expanduser()
     if not db_path.is_file():
         sys.exit(f"错误：KVStore 文件不存在：{db_path}")
@@ -233,6 +246,10 @@ def main():
         data, ext = result
 
         target = output / (filename + ext)
+        if target.is_symlink():
+            print("拒绝通过符号链接写入头像", file=sys.stderr)
+            stats["failed"] += 1
+            continue
         try:
             target.write_bytes(data)
         except OSError as e:

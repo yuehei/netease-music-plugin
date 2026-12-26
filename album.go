@@ -152,7 +152,7 @@ func resolveAlbumMatch(albumName, artistName string) (*cachedAlbumMatch, error) 
 	if bestMatch == nil || (bestMatch.PicURL == "" && bestMatch.ID == 0) {
 		pdk.Log(pdk.LogDebug, "no matching album found")
 		if err := kvSetWithTTL(cacheKey, cachedAlbumMatch{}, negativeCacheTTLSeconds); err != nil {
-			pdk.Log(pdk.LogWarn, "failed to cache negative album result: "+err.Error())
+			pdk.Log(pdk.LogWarn, "failed to cache negative album result")
 		}
 		return nil, nil
 	}
@@ -165,7 +165,7 @@ func resolveAlbumMatch(albumName, artistName string) (*cachedAlbumMatch, error) 
 	// Cache with standard TTL
 	ttl := cacheTTLSeconds(configCacheTTLDays)
 	if err := kvSetWithTTL(cacheKey, match, ttl); err != nil {
-		pdk.Log(pdk.LogWarn, "failed to cache album match: "+err.Error())
+		pdk.Log(pdk.LogWarn, "failed to cache album match")
 	}
 
 	return match, nil
@@ -216,21 +216,13 @@ func searchArtistAlbums(id int64, name string) (*neteaseAlbum, error) {
 	return nil, fmt.Errorf("artist album search exceeded %d pages", maxPages)
 }
 
-// fetchAlbumDescription returns the editorial description of an album. The
-// second return value reports whether the fetch succeeded, so the caller can
-// distinguish "no description" (cacheable) from "fetch failed" (retry later).
-func fetchAlbumDescription(albumID int64) (string, bool) {
-	path := fmt.Sprintf("/album?id=%d", albumID)
-
-	var albumResp neteaseAlbumDetailResponse
-	if err := apiGet(path, &albumResp); err != nil {
-		pdk.Log(pdk.LogWarn, fmt.Sprintf("failed to fetch album %d: %s", albumID, err.Error()))
-		return "", false
+func fetchAlbumDescription(albumID int64) (string, error) {
+	var resp neteaseAlbumDetailResponse
+	if err := apiGet(fmt.Sprintf("/album?id=%d", albumID), &resp); err != nil {
+		return "", err
 	}
-	if albumResp.Code != 200 {
-		pdk.Log(pdk.LogWarn, fmt.Sprintf("album detail returned code %d for album %d", albumResp.Code, albumID))
-		return "", false
+	if resp.Code != 200 {
+		return "", fmt.Errorf("album detail returned code %d", resp.Code)
 	}
-
-	return normalizeText(albumResp.Album.Description), true
+	return normalizeText(resp.Album.Description), nil
 }

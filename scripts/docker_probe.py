@@ -16,6 +16,11 @@ class Fixture(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         args = parse_qs(url.query)
         calls.append((url.path, self.headers.get("Cookie"), args.get("cookie")))
+        if url.path == "/artist/top/song":
+            self.send_response(429)
+            self.send_header("Retry-After", "60")
+            self.end_headers()
+            return
         if url.path == "/search" and args["type"] == ["1"]:
             song = {"name": "Probe", "artists": [{"name": "Fixture"}]}
             result = {"result": {"songs": [
@@ -81,5 +86,8 @@ for _ in range(2):
 assert sum(path == "/lyric/new" for path, _, _ in calls) == 1, calls
 album = rest("getAlbumInfo2", id=songs[0]["albumId"])
 assert "Paged fixture" in json.dumps(album), album
+for _ in range(2):
+    rest("getTopSongs", artist="Fixture", count=5)
+assert sum(path == "/artist/top/song" for path, _, _ in calls) == 1, calls
 assert all(not cookie and not param for _, cookie, param in calls), calls
-print("PASS: version matching, merged lyrics, cache reuse, album pagination and anonymous public requests")
+print("PASS: version matching, merged lyrics, cache reuse, album pagination, throttle backoff and anonymous public requests")

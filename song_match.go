@@ -45,7 +45,7 @@ func (q songQuery) override(path string, libraryID int32) int64 {
 	}
 	var rules []songOverride
 	if err := json.Unmarshal([]byte(raw), &rules); err != nil {
-		pdk.Log(pdk.LogWarn, "invalid song_id_overrides: "+err.Error())
+		pdk.Log(pdk.LogWarn, "invalid song_id_overrides")
 		return 0
 	}
 	var songID, albumID int64

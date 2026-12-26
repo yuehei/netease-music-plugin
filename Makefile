@@ -7,7 +7,7 @@ TINYGO := $(shell command -v tinygo 2> /dev/null)
 
 test:
 	go test -race ./...
-	python3 scripts/test_cache_tool.py
+	python3 -m unittest discover -s scripts -p 'test_*.py'
 
 test-docker: package
 	bash scripts/docker_test.sh

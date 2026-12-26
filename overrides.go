@@ -139,7 +139,7 @@ func (o *artistOverrides) reset() {
 func (o *artistOverrides) loadShared() bool {
 	data, ok, err := host.CacheGetBytes(overrideStateKey)
 	if err != nil {
-		pdk.Log(pdk.LogWarn, "overrides cache read failed: "+err.Error())
+		pdk.Log(pdk.LogWarn, "overrides cache read failed")
 		return false
 	}
 	if !ok || len(data) == 0 {
@@ -147,7 +147,7 @@ func (o *artistOverrides) loadShared() bool {
 	}
 	var st overrideState
 	if err := json.Unmarshal(data, &st); err != nil {
-		pdk.Log(pdk.LogWarn, "overrides cache payload invalid: "+err.Error())
+		pdk.Log(pdk.LogWarn, "overrides cache payload invalid")
 		return false
 	}
 	o.loaded = true
@@ -177,7 +177,7 @@ func (o *artistOverrides) saveShared() {
 		return
 	}
 	if err := host.CacheSetBytes(overrideStateKey, data, overrideStateTTL); err != nil {
-		pdk.Log(pdk.LogWarn, "overrides cache write failed: "+err.Error())
+		pdk.Log(pdk.LogWarn, "overrides cache write failed")
 	}
 }
 

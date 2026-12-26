@@ -32,6 +32,8 @@ func resetMocks() {
 	host.HTTPMock.Calls = nil
 	host.CacheMock.ExpectedCalls = nil
 	host.CacheMock.Calls = nil
+	host.CacheMock.On("GetInt", mock.Anything).Return(int64(0), false, nil).Maybe()
+	host.CacheMock.On("SetInt", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 	pdk.PDKMock.On("Log", mock.Anything, mock.Anything).Maybe()
 
 	// Reset the in-memory artist overrides cache between specs (including

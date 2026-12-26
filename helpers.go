@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/navidrome/navidrome/plugins/pdk/go/host"
 	"github.com/navidrome/navidrome/plugins/pdk/go/metadata"
@@ -41,7 +42,8 @@ func getAPIEndpoints() []string {
 	return endpoints
 }
 
-// errNoAPIEndpoint is returned by apiGet when no API endpoint is configured.
+var errNoSecureEndpoint = errors.New("MUSIC_U requires an HTTPS or loopback API endpoint")
+
 var errNoAPIEndpoint = errors.New("api_endpoints not configured: set at least one API endpoint in the plugin settings")
 
 // retryableAPICodes are Netease API-level codes worth retrying on another
@@ -61,26 +63,6 @@ func shuffledAPIEndpoints() []string {
 	endpoints := getAPIEndpoints()
 	rand.Shuffle(len(endpoints), func(i, j int) { endpoints[i], endpoints[j] = endpoints[j], endpoints[i] })
 	return endpoints
-}
-
-// Use real requests as passive probes. The shared cache expires failed
-// mirrors automatically, so no timers or background traffic are needed.
-const mirrorCooldownSeconds int64 = 60
-
-func healthyEndpoints(endpoints []string) []string {
-	if len(endpoints) < 2 {
-		return endpoints
-	}
-	ready := make([]string, 0, len(endpoints))
-	for _, ep := range endpoints {
-		if down, err := host.CacheHas("mirror:" + ep); err != nil || !down {
-			ready = append(ready, ep)
-		}
-	}
-	if len(ready) == 0 {
-		return endpoints[:1]
-	}
-	return ready
 }
 
 // getMusicU returns the configured Netease MUSIC_U cookie value, or "" when
@@ -115,63 +97,83 @@ func apiRequest[T any](path string, target *T, musicU string) error {
 		pdk.Log(pdk.LogWarn, "api_endpoints not configured: set at least one API endpoint in the plugin settings")
 		return errNoAPIEndpoint
 	}
-	multiple := len(endpoints) > 1
-	endpoints = healthyEndpoints(endpoints)
-	if len(endpoints) > maxEndpointAttempts {
-		endpoints = endpoints[:maxEndpointAttempts]
-	}
-
 	if strings.ContainsAny(musicU, ";\r\n") {
 		return errors.New("invalid MUSIC_U: supply only the cookie value")
 	}
-	var lastErr error
-	for i, endpoint := range endpoints {
-		reqURL := endpoint + path
-		// Host errors may include the entire URL, private query and credentials.
-		attempt := fmt.Sprintf("attempt %d", i+1)
+	total := len(endpoints)
+	if musicU != "" {
+		endpoints = slices.DeleteFunc(endpoints, func(ep string) bool {
+			u, _ := url.Parse(ep)
+			return u.Scheme != "https" && u.Hostname() != "127.0.0.1" && u.Hostname() != "::1"
+		})
+		if len(endpoints) == 0 {
+			return errNoSecureEndpoint
+		}
+	}
 
-		body, statusCode, err := httpGet(reqURL, musicU)
-		cooldown := err != nil || statusCode == 429 || statusCode >= 500
+	plan := planMirrors(endpoints, time.Now().Unix())
+	var lastErr error
+	for i, ep := range plan.ready[:min(len(plan.ready), maxEndpointAttempts)] {
+		resp, err := httpGet(ep+path, musicU)
+		var delay int64
+		var cooldown bool
 		switch {
 		case err != nil:
-			lastErr = fmt.Errorf("%s: request failed, check connectivity and allowed hosts", attempt)
-		case statusCode != 200:
-			lastErr = fmt.Errorf("%s: returned status %d", attempt, statusCode)
+			// Do not echo host errors: they may contain the URL or headers.
+			lastErr = errors.New("request failed, check connectivity and allowed hosts")
+			cooldown = true
+		case resp.StatusCode == 429:
+			delay = retryAfterSeconds(resp.Headers, time.Now())
+		case resp.StatusCode != 200:
+			lastErr = fmt.Errorf("HTTP status %d", resp.StatusCode)
+			cooldown = resp.StatusCode >= 500 || resp.StatusCode == 403
 		default:
 			var head struct {
 				Code int `json:"code"`
 			}
-			if jsonErr := json.Unmarshal(body, &head); jsonErr != nil || head.Code == 0 {
-				lastErr = fmt.Errorf("%s: missing or invalid response code", attempt)
+			if json.Unmarshal(resp.Body, &head) != nil || head.Code == 0 {
+				lastErr = errors.New("missing or invalid response code")
 				cooldown = true
 				break
 			}
 			if retryableAPICodes[head.Code] {
-				cooldown = true
-				lastErr = fmt.Errorf("%s: rate limited (code %d)", attempt, head.Code)
+				delay = retryAfterSeconds(resp.Headers, time.Now())
 				break
 			}
-			if multiple && head.Code >= 500 && head.Code < 600 {
+			if len(endpoints) > 1 && (head.Code == 403 || head.Code >= 500 && head.Code < 600) {
+				lastErr = fmt.Errorf("upstream code %d", head.Code)
 				cooldown = true
-				lastErr = fmt.Errorf("%s: upstream code %d", attempt, head.Code)
 				break
 			}
 			var result T
-			if jsonErr := json.Unmarshal(body, &result); jsonErr != nil {
+			if json.Unmarshal(resp.Body, &result) != nil {
+				lastErr = errors.New("invalid response format")
 				cooldown = true
-				lastErr = fmt.Errorf("%s: invalid response format", attempt)
 				break
 			}
-			if multiple && head.Code == 200 {
-				_ = host.CacheRemove("mirror:" + endpoint)
+			if len(endpoints) > 1 && head.Code == 200 {
+				_ = host.CacheRemove(mirrorKey(ep))
 			}
 			*target = result
 			return nil
 		}
-		if multiple && cooldown {
-			_ = host.CacheSetInt("mirror:"+endpoint, 1, mirrorCooldownSeconds)
+		if delay > 0 {
+			until := time.Now().Unix() + delay
+			plan.limit(until)
+			_ = host.CacheSetInt(mirrorKey(ep), until, delay)
+			lastErr = errors.New("rate limited")
+		} else if cooldown && len(endpoints) > 1 {
+			_ = host.CacheSetInt(mirrorKey(ep), 0, mirrorCooldownSeconds)
 		}
-		pdk.Log(pdk.LogDebug, "endpoint attempt failed: "+lastErr.Error())
+		pdk.Log(pdk.LogDebug, fmt.Sprintf("attempt %d: %s", i+1, lastErr))
+	}
+	// An untried, failed, or authentication-ineligible mirror is not evidence
+	// that the entire metadata agent is throttled.
+	if plan.limited == total {
+		return &throttleErr{seconds: max(1, min(maxRetrySeconds, plan.earliest-time.Now().Unix()))}
+	}
+	if lastErr == nil {
+		return errors.New("authenticated mirrors temporarily unavailable")
 	}
 	return fmt.Errorf("endpoint attempts exhausted: %w", lastErr)
 }
@@ -236,22 +238,18 @@ func clampLimit(limit, total int) int {
 	return limit
 }
 
-func httpGet(rawURL, musicU string) ([]byte, int32, error) {
+func httpGet(rawURL, musicU string) (*host.HTTPResponse, error) {
 	headers := map[string]string{"User-Agent": userAgent}
 	if musicU != "" {
 		headers["Cookie"] = "MUSIC_U=" + musicU
 	}
-	resp, err := host.HTTPSend(host.HTTPRequest{
+	return host.HTTPSend(host.HTTPRequest{
 		Method:            "GET",
 		URL:               rawURL,
 		Headers:           headers,
 		NoFollowRedirects: musicU != "",
 		TimeoutMs:         httpTimeoutMs,
 	})
-	if err != nil {
-		return nil, 0, err
-	}
-	return resp.Body, resp.StatusCode, nil
 }
 
 func normalizeName(name string) string {
@@ -280,9 +278,10 @@ func normalizeText(s string) string {
 // scheme is forced to https and any existing query string is replaced.
 func resizeImageURL(imageURL string, size int) string {
 	u, err := url.Parse(imageURL)
-	if err != nil {
-		return imageURL
+	if err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http" && u.Scheme != "") {
+		return ""
 	}
+	u.Fragment = ""
 	u.Scheme = "https"
 	u.RawQuery = fmt.Sprintf("param=%dy%d", size, size)
 	return u.String()
@@ -292,8 +291,12 @@ func buildImageList(baseURL string) []metadata.ImageInfo {
 	sizes := []int{1500, 600, 300}
 	images := make([]metadata.ImageInfo, 0, len(sizes))
 	for _, size := range sizes {
+		url := resizeImageURL(baseURL, size)
+		if url == "" {
+			return nil
+		}
 		images = append(images, metadata.ImageInfo{
-			URL:  resizeImageURL(baseURL, size),
+			URL:  url,
 			Size: int32(size),
 		})
 	}

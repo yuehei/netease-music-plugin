@@ -278,7 +278,7 @@ func (q songQuery) resolveSongID() (int64, error) {
 	if song == nil {
 		pdk.Log(pdk.LogDebug, "no song found")
 		if err := kvSetWithTTL(cacheKey, cachedSongID{}, negativeCacheTTLSeconds); err != nil {
-			pdk.Log(pdk.LogWarn, "failed to cache negative song result: "+err.Error())
+			pdk.Log(pdk.LogWarn, "failed to cache negative song result")
 		}
 		return 0, nil
 	}
@@ -288,7 +288,7 @@ func (q songQuery) resolveSongID() (int64, error) {
 		MatchedAlbum: song.albumName(), DurationMS: song.durationMS(),
 	}
 	if err := kvSetWithTTL(cacheKey, entry, cacheTTLSeconds(configLyricsCacheTTLDays)); err != nil {
-		pdk.Log(pdk.LogWarn, "failed to cache song ID: "+err.Error())
+		pdk.Log(pdk.LogWarn, "failed to cache song ID")
 	} else {
 		pdk.Log(pdk.LogDebug, fmt.Sprintf("cached song ID: %d", song.ID))
 	}
@@ -322,7 +322,8 @@ func fetchLyrics(songID int64, trackPath string, needRoman bool) (*cachedLyrics,
 	for _, path := range paths {
 		var lyricResp neteaseLyricResponse
 		if err := apiGet(path, &lyricResp); err != nil {
-			if errors.Is(err, errNoAPIEndpoint) {
+			var throttle *throttleErr
+			if errors.As(err, &throttle) || errors.Is(err, errNoAPIEndpoint) {
 				fetchErr = err
 				break
 			}
@@ -345,7 +346,7 @@ func fetchLyrics(songID int64, trackPath string, needRoman bool) (*cachedLyrics,
 			Path:         trackPath,
 		}
 		if err := kvSetWithTTL(cacheKey, lyrics, cacheTTLSeconds(configLyricsCacheTTLDays)); err != nil {
-			pdk.Log(pdk.LogWarn, "failed to cache lyrics: "+err.Error())
+			pdk.Log(pdk.LogWarn, "failed to cache lyrics")
 		} else {
 			pdk.Log(pdk.LogDebug, fmt.Sprintf("cached lyrics: %s", cacheKey))
 		}
@@ -361,7 +362,7 @@ func fetchLyrics(songID int64, trackPath string, needRoman bool) (*cachedLyrics,
 	}
 	pdk.Log(pdk.LogDebug, fmt.Sprintf("no lyrics found for song %d", songID))
 	if err := kvSetWithTTL(cacheKey, cachedLyrics{}, cacheTTLSeconds(configLyricsCacheTTLDays)); err != nil {
-		pdk.Log(pdk.LogWarn, "failed to cache negative lyrics: "+err.Error())
+		pdk.Log(pdk.LogWarn, "failed to cache negative lyrics")
 	}
 	return &cachedLyrics{}, nil
 }

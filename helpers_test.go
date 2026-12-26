@@ -90,8 +90,6 @@ var _ = Describe("helpers", func() {
 
 	Describe("apiGet", func() {
 		BeforeEach(func() {
-			host.CacheMock.On("Has", mock.Anything).Return(false, nil).Maybe()
-			host.CacheMock.On("SetInt", mock.Anything, int64(1), mirrorCooldownSeconds).Return(nil).Maybe()
 			host.CacheMock.On("Remove", mock.Anything).Return(nil).Maybe()
 		})
 		It("returns a clear error when no endpoint is configured", func() {
@@ -226,7 +224,7 @@ var _ = Describe("helpers", func() {
 			var out struct{}
 			err := apiGet("/test", &out)
 			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("rate limited"))
+			Expect(err.Error()).To(HavePrefix("agent(retry_later:"))
 		})
 
 		It("tries at most maxEndpointAttempts mirrors even when more are configured", func() {
@@ -383,10 +381,10 @@ var _ = Describe("helpers", func() {
 				Body:       []byte("response"),
 			}, nil)
 
-			body, status, err := httpGet("https://example.com/test", "")
+			resp, err := httpGet("https://example.com/test", "")
 			Expect(err).ToNot(HaveOccurred())
-			Expect(status).To(Equal(int32(200)))
-			Expect(body).To(Equal([]byte("response")))
+			Expect(resp.StatusCode).To(Equal(int32(200)))
+			Expect(resp.Body).To(Equal([]byte("response")))
 		})
 	})
 
@@ -401,9 +399,12 @@ var _ = Describe("helpers", func() {
 			Expect(resizeImageURL(url, 300)).To(Equal("https://p4.music.126.net/abcdef/12345.jpg?param=300y300"))
 		})
 
-		It("returns unparseable URLs unchanged", func() {
+		It("rejects malformed and credential-bearing artwork URLs", func() {
 			url := "ht%tp://bad url"
-			Expect(resizeImageURL(url, 300)).To(Equal(url))
+			Expect(resizeImageURL(url, 300)).To(BeEmpty())
+			Expect(buildImageList("https://user:pass@example.com/a.jpg")).To(BeEmpty())
+			Expect(buildImageList("file:///tmp/cover")).To(BeEmpty())
+			Expect(resizeImageURL("https://example.com/a.jpg#private", 300)).To(Equal("https://example.com/a.jpg?param=300y300"))
 		})
 	})
 

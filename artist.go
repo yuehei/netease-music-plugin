@@ -105,7 +105,7 @@ func resolveArtistID(artistName string) (int64, error) {
 	if id, ok := artistOverrideCache.get(normalized); ok {
 		if cachedID, cached := readCachedArtistID(cacheKey, exactOnly, true); !cached || cachedID != id {
 			if err := kvSet(cacheKey, cachedArtistID{ExactOnly: exactOnly, Manual: true, ArtistID: id}); err != nil {
-				pdk.Log(pdk.LogWarn, "failed to cache override artist ID: "+err.Error())
+				pdk.Log(pdk.LogWarn, "failed to cache override artist ID")
 			} else {
 				pdk.Log(pdk.LogDebug, fmt.Sprintf("updated artist ID cache from override: %d", id))
 			}
@@ -150,7 +150,7 @@ func resolveArtistID(artistName string) (int64, error) {
 	if bestMatch == nil || bestMatch.ID <= 0 {
 		pdk.Log(pdk.LogDebug, "no matching artist found")
 		if err := kvSetWithTTL(cacheKey, cachedArtistID{ExactOnly: exactOnly}, negativeCacheTTLSeconds); err != nil {
-			pdk.Log(pdk.LogWarn, "failed to cache negative artist result: "+err.Error())
+			pdk.Log(pdk.LogWarn, "failed to cache negative artist result")
 		} else {
 			pdk.Log(pdk.LogDebug, "cached negative artist ID")
 		}
@@ -163,7 +163,7 @@ func resolveArtistID(artistName string) (int64, error) {
 
 	// Cache permanently
 	if err := kvSet(cacheKey, cachedArtistID{ExactOnly: exactOnly, ArtistID: bestMatch.ID}); err != nil {
-		pdk.Log(pdk.LogWarn, "failed to cache artist ID: "+err.Error())
+		pdk.Log(pdk.LogWarn, "failed to cache artist ID")
 	} else {
 		pdk.Log(pdk.LogDebug, fmt.Sprintf("cached artist ID: %d", bestMatch.ID))
 	}
@@ -218,7 +218,7 @@ func fetchArtistPage(artistID int64) (*cachedArtistPage, error) {
 	}
 
 	if err := kvSetWithTTL(cacheKey, page, cacheTTLSeconds(configCacheTTLDays)); err != nil {
-		pdk.Log(pdk.LogWarn, "failed to cache page data: "+err.Error())
+		pdk.Log(pdk.LogWarn, "failed to cache page data")
 	}
 
 	return page, nil
@@ -240,6 +240,10 @@ func fetchSimilarArtists(artistID int64, musicU string) ([]neteaseArtist, error)
 
 	var simiResp neteaseSimiArtistResponse
 	if err := apiRequest(path, &simiResp, musicU); err != nil {
+		if errors.Is(err, errNoSecureEndpoint) {
+			pdk.Log(pdk.LogWarn, errNoSecureEndpoint.Error())
+			return nil, nil
+		}
 		return nil, fmt.Errorf("Netease similar artists: %w", err)
 	}
 	if simiResp.Code != 200 {
@@ -253,7 +257,7 @@ func fetchSimilarArtists(artistID int64, musicU string) ([]neteaseArtist, error)
 		artists = []neteaseArtist{}
 	}
 	if err := kvSetWithTTL(cacheKey, artists, cacheTTLSeconds(configCacheTTLDays)); err != nil {
-		pdk.Log(pdk.LogWarn, "failed to cache similar artists: "+err.Error())
+		pdk.Log(pdk.LogWarn, "failed to cache similar artists")
 	}
 
 	return artists, nil

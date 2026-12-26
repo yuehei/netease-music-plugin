@@ -18,7 +18,7 @@
         "music_u": {
           "type": "string",
           "title": "MUSIC_U（可选）",
-          "description": "仅相似艺术家需要。请只填 Cookie 中的 MUSIC_U 值，留空跳过查询。建议使用可信的 HTTPS 镜像。",
+          "description": "仅相似艺术家需要。请只填 Cookie 中的 MUSIC_U 值，留空跳过查询。仅向 HTTPS 镜像或本机回环地址发送，请确保所有镜像可信。",
           "default": ""
         },
         "cache_ttl_days": {

@@ -3,6 +3,7 @@ package main
 import (
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -152,7 +153,11 @@ func (a *neteaseMusicAgent) GetArtistImages(input metadata.ArtistRequest) (*meta
 		return nil, nil
 	}
 
-	return &metadata.ArtistImagesResponse{Images: buildImageList(page.ImageURL)}, nil
+	images := buildImageList(page.ImageURL)
+	if len(images) == 0 {
+		return nil, nil
+	}
+	return &metadata.ArtistImagesResponse{Images: images}, nil
 }
 
 // GetSimilarArtists returns similar artists from Netease Cloud Music.
@@ -231,7 +236,7 @@ func (a *neteaseMusicAgent) GetArtistTopSongs(input metadata.TopSongsRequest) (*
 	// Cache with TTL
 	ttl := cacheTTLSeconds(configCacheTTLDays)
 	if err := kvSetWithTTL(cacheKey, result, ttl); err != nil {
-		pdk.Log(pdk.LogWarn, "failed to cache top songs: "+err.Error())
+		pdk.Log(pdk.LogWarn, "failed to cache top songs")
 	}
 
 	return result, nil
@@ -252,7 +257,11 @@ func (a *neteaseMusicAgent) GetAlbumImages(input metadata.AlbumRequest) (*metada
 		return nil, nil
 	}
 
-	return &metadata.AlbumImagesResponse{Images: buildImageList(match.ArtworkURL)}, nil
+	images := buildImageList(match.ArtworkURL)
+	if len(images) == 0 {
+		return nil, nil
+	}
+	return &metadata.AlbumImagesResponse{Images: images}, nil
 }
 
 // GetAlbumInfo returns the Netease Cloud Music URL and editorial description for an album.
@@ -289,16 +298,20 @@ func (a *neteaseMusicAgent) GetAlbumInfo(input metadata.AlbumRequest) (*metadata
 		URL:  fmt.Sprintf(neteaseAlbumURL, match.AlbumID),
 	}
 
-	description, fetched := fetchAlbumDescription(match.AlbumID)
-	resp.Description = description
-	if !fetched {
+	description, err := fetchAlbumDescription(match.AlbumID)
+	if err != nil {
+		var throttle *throttleErr
+		if errors.As(err, &throttle) {
+			return nil, err
+		}
 		// Fetch failed: return URL but don't cache, so the next call retries.
 		return resp, nil
 	}
 
+	resp.Description = description
 	entry := cachedAlbumInfo{URL: resp.URL, Description: description}
 	if err := kvSetWithTTL(cacheKey, entry, cacheTTLSeconds(configCacheTTLDays)); err != nil {
-		pdk.Log(pdk.LogWarn, "failed to cache album info: "+err.Error())
+		pdk.Log(pdk.LogWarn, "failed to cache album info")
 	}
 	return resp, nil
 }
