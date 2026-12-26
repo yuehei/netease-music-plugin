@@ -2,7 +2,7 @@
   "$schema": "https://raw.githubusercontent.com/navidrome/navidrome/v0.66.0/plugins/manifest-schema.json",
   "name": "网易云音乐元数据代理",
   "author": "yuehei",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "通过 NeteaseCloudMusicApi 兼容接口，从网易云音乐获取艺术家与专辑元数据及歌词",
   "website": "https://github.com/yuehei/netease-music-plugin",
   "config": {
