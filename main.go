@@ -10,6 +10,7 @@ import (
 	"github.com/navidrome/navidrome/plugins/pdk/go/lyrics"
 	"github.com/navidrome/navidrome/plugins/pdk/go/metadata"
 	"github.com/navidrome/navidrome/plugins/pdk/go/pdk"
+	"github.com/navidrome/navidrome/plugins/pdk/go/types"
 )
 
 //go:embed manifest.json
@@ -34,7 +35,6 @@ const (
 	neteaseArtistURL        = "https://music.163.com/#/artist?id=%d"
 	neteaseAlbumURL         = "https://music.163.com/#/album?id=%d"
 	defaultCacheTTL         = 7 // days
-	defaultLyricsCacheTTL   = 7 // days
 	defaultTopSongs         = 10
 	httpTimeoutMs           = 10000
 	negativeCacheTTLSeconds = 7200 // 2 hours
@@ -44,6 +44,8 @@ const (
 	configMusicU             = "music_u"
 	configCacheTTLDays       = "cache_ttl_days"
 	configLyricsCacheTTLDays = "lyrics_cache_ttl_days"
+	configSongOverrides      = "song_id_overrides"
+	configLyricsExactMatch   = "lyrics_exact_match"
 	configLyricsDisplayMode  = "lyrics_display_mode"
 	configArtistExactMatch   = "artist_exact_match"
 	configArtistIDOverride   = "artist_id_overrides"
@@ -59,9 +61,11 @@ const (
 
 // Lyrics display modes (lyrics_display_mode).
 const (
-	displayModeOriginal  = "original"  // 原文 + 翻译两条，由客户端选择（默认）
-	displayModeBilingual = "bilingual" // 按时间轴合并为一条"原文（译文）"
-	displayModeChinese   = "chinese"   // 仅中文翻译
+	displayModeOriginal   = "original" // 原文 + 翻译两条，由客户端选择（默认）
+	displayModeRomanized  = "romanized"
+	displayModeTrilingual = "trilingual"
+	displayModeBilingual  = "bilingual" // 按时间轴合并为一条"原文（译文）"
+	displayModeChinese    = "chinese"   // 仅中文翻译
 )
 
 // Compile-time interface assertions
@@ -119,7 +123,7 @@ func (a *neteaseMusicAgent) GetArtistBiography(input metadata.ArtistRequest) (*m
 		return nil, err
 	}
 	if page == nil || page.Biography == "" {
-		pdk.Log(pdk.LogDebug, "no biography found for: "+input.Name)
+		pdk.Log(pdk.LogDebug, "no biography found")
 		return nil, nil
 	}
 
@@ -144,7 +148,7 @@ func (a *neteaseMusicAgent) GetArtistImages(input metadata.ArtistRequest) (*meta
 		return nil, err
 	}
 	if page == nil || page.ImageURL == "" {
-		pdk.Log(pdk.LogDebug, "no artist image found for: "+input.Name)
+		pdk.Log(pdk.LogDebug, "no artist image found")
 		return nil, nil
 	}
 
@@ -154,7 +158,8 @@ func (a *neteaseMusicAgent) GetArtistImages(input metadata.ArtistRequest) (*meta
 // GetSimilarArtists returns similar artists from Netease Cloud Music.
 // Requires the MUSIC_U cookie to be configured; degrades gracefully otherwise.
 func (a *neteaseMusicAgent) GetSimilarArtists(input metadata.SimilarArtistsRequest) (*metadata.SimilarArtistsResponse, error) {
-	if !isEnabled(configSimilarArtists) {
+	musicU := getMusicU()
+	if !isEnabled(configSimilarArtists) || musicU == "" {
 		return nil, nil
 	}
 	artistID, err := resolveArtistID(input.Name)
@@ -165,20 +170,20 @@ func (a *neteaseMusicAgent) GetSimilarArtists(input metadata.SimilarArtistsReque
 		return nil, nil
 	}
 
-	similar, err := fetchSimilarArtists(artistID)
+	similar, err := fetchSimilarArtists(artistID, musicU)
 	if err != nil {
 		return nil, err
 	}
 	if len(similar) == 0 {
-		pdk.Log(pdk.LogDebug, "no similar artists found for: "+input.Name)
+		pdk.Log(pdk.LogDebug, "no similar artists found")
 		return nil, nil
 	}
 
 	limit := clampLimit(int(input.Limit), len(similar))
 
-	artists := make([]metadata.ArtistRef, 0, limit)
+	artists := make([]types.ArtistRef, 0, limit)
 	for i := 0; i < limit; i++ {
-		artists = append(artists, metadata.ArtistRef{
+		artists = append(artists, types.ArtistRef{
 			Name: similar[i].Name,
 		})
 	}
@@ -199,7 +204,7 @@ func (a *neteaseMusicAgent) GetArtistTopSongs(input metadata.TopSongsRequest) (*
 		return nil, nil
 	}
 
-	count := int(input.Count)
+	count := min(int(input.Count), 500)
 	if count <= 0 {
 		count = defaultTopSongs
 	}
@@ -208,7 +213,7 @@ func (a *neteaseMusicAgent) GetArtistTopSongs(input metadata.TopSongsRequest) (*
 	cacheKey := fmt.Sprintf("topsongs:%d:%d", artistID, count)
 	var cached metadata.TopSongsResponse
 	if kvGet(cacheKey, &cached) {
-		pdk.Log(pdk.LogDebug, "top songs cache hit: "+cacheKey)
+		pdk.Log(pdk.LogDebug, "top songs cache hit")
 		return &cached, nil
 	}
 
@@ -217,14 +222,14 @@ func (a *neteaseMusicAgent) GetArtistTopSongs(input metadata.TopSongsRequest) (*
 		return nil, err
 	}
 	if len(songs) == 0 {
-		pdk.Log(pdk.LogDebug, "no top songs found for: "+input.Name)
+		pdk.Log(pdk.LogDebug, "no top songs found")
 		return nil, nil
 	}
 
 	result := &metadata.TopSongsResponse{Songs: songs}
 
 	// Cache with TTL
-	ttl := getCacheTTLSeconds()
+	ttl := cacheTTLSeconds(configCacheTTLDays)
 	if err := kvSetWithTTL(cacheKey, result, ttl); err != nil {
 		pdk.Log(pdk.LogWarn, "failed to cache top songs: "+err.Error())
 	}
@@ -234,7 +239,7 @@ func (a *neteaseMusicAgent) GetArtistTopSongs(input metadata.TopSongsRequest) (*
 
 // GetAlbumImages returns album artwork from Netease Cloud Music in multiple sizes.
 func (a *neteaseMusicAgent) GetAlbumImages(input metadata.AlbumRequest) (*metadata.AlbumImagesResponse, error) {
-	if !isEnabled(configAlbumImages) {
+	if !isOptInEnabled(configAlbumImages) {
 		return nil, nil
 	}
 
@@ -243,7 +248,7 @@ func (a *neteaseMusicAgent) GetAlbumImages(input metadata.AlbumRequest) (*metada
 		return nil, err
 	}
 	if match == nil || match.ArtworkURL == "" {
-		pdk.Log(pdk.LogDebug, fmt.Sprintf("no album artwork found for '%s' by '%s'", input.Name, input.Artist))
+		pdk.Log(pdk.LogDebug, "no album artwork found")
 		return nil, nil
 	}
 
@@ -258,7 +263,7 @@ func (a *neteaseMusicAgent) GetAlbumInfo(input metadata.AlbumRequest) (*metadata
 		return nil, nil
 	}
 
-	cacheKey := fmt.Sprintf("album_info:%s:%s", normalizeName(input.Artist), normalizeName(input.Name))
+	cacheKey := albumCacheKey("album_info", input.Artist, input.Name)
 	var cachedInfo cachedAlbumInfo
 	if kvGet(cacheKey, &cachedInfo) {
 		if cachedInfo.URL == "" {
@@ -292,7 +297,7 @@ func (a *neteaseMusicAgent) GetAlbumInfo(input metadata.AlbumRequest) (*metadata
 	}
 
 	entry := cachedAlbumInfo{URL: resp.URL, Description: description}
-	if err := kvSetWithTTL(cacheKey, entry, getCacheTTLSeconds()); err != nil {
+	if err := kvSetWithTTL(cacheKey, entry, cacheTTLSeconds(configCacheTTLDays)); err != nil {
 		pdk.Log(pdk.LogWarn, "failed to cache album info: "+err.Error())
 	}
 	return resp, nil
@@ -314,15 +319,36 @@ func (a *neteaseMusicAgent) GetLyrics(input lyrics.GetLyricsRequest) (lyrics.Get
 		return empty, errLyricsNotFound
 	}
 
-	songID, err := resolveSongID(input.Track.Artist, title)
-	if err != nil {
-		return empty, err
+	exact := isOptInEnabled(configLyricsExactMatch)
+	artist := strings.TrimSpace(input.Track.Artist)
+	if (exact || artist == "") && len(input.Track.Artists) > 0 {
+		if lead := strings.TrimSpace(input.Track.Artists[0].Name); lead != "" {
+			artist = lead
+		}
+	}
+	q := songQuery{
+		artist: artist, title: title, album: strings.TrimSpace(input.Track.Album),
+		durationMS: int64(float64(input.Track.Duration)*1000 + 0.5), exact: exact,
+	}
+	songID := q.override(input.Track.Path, input.Track.LibraryID)
+	if songID > 0 {
+		pdk.Log(pdk.LogDebug, fmt.Sprintf("manual song match id=%d", songID))
+	} else {
+		if exact && artist == "" {
+			return empty, errLyricsNotFound
+		}
+		var err error
+		songID, err = q.resolveSongID()
+		if err != nil {
+			return empty, err
+		}
 	}
 	if songID == 0 {
 		return empty, errLyricsNotFound
 	}
 
-	lyric, err := fetchLyrics(songID, input.Track.Path)
+	mode := getLyricsDisplayMode()
+	lyric, err := fetchLyrics(songID, input.Track.Path, mode == displayModeRomanized || mode == displayModeTrilingual)
 	if err != nil {
 		return empty, err
 	}
@@ -330,7 +356,7 @@ func (a *neteaseMusicAgent) GetLyrics(input lyrics.GetLyricsRequest) (lyrics.Get
 		return empty, errLyricsNotFound
 	}
 
-	return lyrics.GetLyricsResponse{Lyrics: buildLyricsEntries(lyric, getLyricsDisplayMode())}, nil
+	return lyrics.GetLyricsResponse{Lyrics: buildLyricsEntries(lyric, mode)}, nil
 }
 
 // getLyricsDisplayMode returns the configured lyrics display mode, defaulting
@@ -341,7 +367,7 @@ func getLyricsDisplayMode() string {
 		return displayModeOriginal
 	}
 	switch val {
-	case displayModeBilingual, displayModeChinese:
+	case displayModeBilingual, displayModeChinese, displayModeRomanized, displayModeTrilingual:
 		return val
 	default:
 		return displayModeOriginal
@@ -356,6 +382,10 @@ func getLyricsDisplayMode() string {
 // second lang="zh" entry — the client decides which one to display.
 func buildLyricsEntries(lyric *cachedLyrics, mode string) []lyrics.LyricsText {
 	switch mode {
+	case displayModeRomanized:
+		return []lyrics.LyricsText{{Text: mergeLrcByTimeline(lyric.Text, lyric.Romanized)}}
+	case displayModeTrilingual:
+		return []lyrics.LyricsText{{Text: mergeLrcByTimeline(lyric.Text, lyric.Romanized, lyric.Translated)}}
 	case displayModeBilingual:
 		if lyric.Translated != "" {
 			return []lyrics.LyricsText{{Text: mergeLrcByTimeline(lyric.Text, lyric.Translated)}}

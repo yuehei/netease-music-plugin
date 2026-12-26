@@ -6,3 +6,9 @@ netease-music-plugin
 .DS_Store
 .idea/
 __pycache__/
+.env
+.env.*
+*.db
+*.db-*
+*.bak
+*.log

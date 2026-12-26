@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/navidrome/navidrome/plugins/pdk/go/pdk"
 )
@@ -16,6 +17,7 @@ type neteaseAlbum struct {
 
 type neteaseArtistAlbumsResponse struct {
 	Code      int            `json:"code"`
+	More      *bool          `json:"more,omitempty"`
 	HotAlbums []neteaseAlbum `json:"hotAlbums"`
 }
 
@@ -39,7 +41,7 @@ type cachedAlbumInfo struct {
 	Description string `json:"description"`
 }
 
-var baseNameDelimiters = []string{" (", " [", " - ", ": "}
+var baseNameDelimiters = []string{" (", " [", " - ", ": ", "（", "【"}
 
 func extractBaseName(normalized string) string {
 	for _, delim := range baseNameDelimiters {
@@ -50,51 +52,36 @@ func extractBaseName(normalized string) string {
 	return strings.TrimSpace(normalized)
 }
 
-func findBestAlbumMatch(albumName string, results []neteaseAlbum) *neteaseAlbum {
-	normalizedAlbum := normalizeName(albumName)
-	baseAlbum := extractBaseName(normalizedAlbum)
+// Keep only the best fallback while scanning. A later exact title always wins.
+type albumMatcher struct {
+	title, base string
+	best        *neteaseAlbum
+	baseMatched bool
+}
 
-	type candidate struct {
-		index          int
-		normalizedName string
-		baseName       string
-	}
-	candidates := make([]candidate, 0, len(results))
-	for i := range results {
-		cn := normalizeName(results[i].Name)
-		candidates = append(candidates, candidate{
-			index:          i,
-			normalizedName: cn,
-			baseName:       extractBaseName(cn),
-		})
-	}
+func newAlbumMatcher(name string) albumMatcher {
+	title := normalizeName(name)
+	return albumMatcher{title: title, base: extractBaseName(title)}
+}
 
-	// Pass 1: exact match on full name
-	for _, c := range candidates {
-		if c.normalizedName == normalizedAlbum {
-			return &results[c.index]
-		}
+func (m *albumMatcher) consider(a neteaseAlbum) bool {
+	title := normalizeName(a.Name)
+	if title == m.title {
+		m.best = &a
+		return true
 	}
-
-	// Pass 2: exact match on base names
-	for _, c := range candidates {
-		if c.baseName == baseAlbum {
-			return &results[c.index]
-		}
+	if m.baseMatched {
+		return false
 	}
-
-	// Pass 3: containment — one base name contains the other.
-	// Require the shorter name to be at least 4 characters to avoid false positives.
-	if len(baseAlbum) >= 4 {
-		for _, c := range candidates {
-			if len(c.baseName) >= 4 &&
-				(strings.Contains(c.baseName, baseAlbum) || strings.Contains(baseAlbum, c.baseName)) {
-				return &results[c.index]
-			}
-		}
+	base := extractBaseName(title)
+	if base == m.base {
+		m.best = &a
+		m.baseMatched = true
+	} else if m.best == nil && utf8.RuneCountInString(m.base) >= 4 && utf8.RuneCountInString(base) >= 4 &&
+		(strings.Contains(base, m.base) || strings.Contains(m.base, base)) {
+		m.best = &a
 	}
-
-	return nil
+	return false
 }
 
 // readCachedAlbumMatch returns the cached album match for cacheKey. The second
@@ -107,15 +94,28 @@ func readCachedAlbumMatch(cacheKey string) (*cachedAlbumMatch, bool) {
 		return nil, false
 	}
 	if cached.AlbumID == 0 && cached.ArtworkURL == "" {
-		pdk.Log(pdk.LogDebug, "album negative cache hit: "+cacheKey)
+		pdk.Log(pdk.LogDebug, "album negative cache hit")
 		return nil, true
 	}
 	if cached.AlbumID != 0 {
-		pdk.Log(pdk.LogDebug, "album cache hit: "+cacheKey)
+		pdk.Log(pdk.LogDebug, "album cache hit")
 		return &cached, true
 	}
-	pdk.Log(pdk.LogDebug, "album cache entry missing ID, refreshing: "+cacheKey)
+	pdk.Log(pdk.LogDebug, "album cache entry missing ID, refreshing")
 	return nil, false
+}
+
+// Both album caches can satisfy requests without resolving the artist.
+func albumCacheKey(kind, artist, album string) string {
+	if getArtistOverridesPath() != "" {
+		if id, ok := artistOverrideCache.get(normalizeName(artist)); ok {
+			return fmt.Sprintf("%s_manual:%d:%s", kind, id, normalizeName(album))
+		}
+	}
+	if isOptInEnabled(configArtistExactMatch) {
+		kind += "_exact"
+	}
+	return kind + ":" + normalizeName(artist) + ":" + normalizeName(album)
 }
 
 func resolveAlbumMatch(albumName, artistName string) (*cachedAlbumMatch, error) {
@@ -129,7 +129,7 @@ func resolveAlbumMatch(albumName, artistName string) (*cachedAlbumMatch, error) 
 	}
 
 	// Check cache
-	cacheKey := fmt.Sprintf("album:%s:%s", normalizedArtist, normalizedAlbum)
+	cacheKey := albumCacheKey("album", normalizedArtist, normalizedAlbum)
 	if match, ok := readCachedAlbumMatch(cacheKey); ok {
 		return match, nil
 	}
@@ -140,27 +140,17 @@ func resolveAlbumMatch(albumName, artistName string) (*cachedAlbumMatch, error) 
 		return nil, fmt.Errorf("failed to resolve artist for album lookup: %w", err)
 	}
 	if artistID == 0 {
-		pdk.Log(pdk.LogDebug, "artist not found for album lookup: "+artistName)
+		pdk.Log(pdk.LogDebug, "artist not found for album lookup")
 		return nil, nil
 	}
 
-	// List the artist's albums via the Netease API
-	path := fmt.Sprintf("/artist/album?id=%d&limit=200", artistID)
-
-	var albumsResp neteaseArtistAlbumsResponse
-	if err := apiGet(path, &albumsResp); err != nil {
-		return nil, fmt.Errorf("Netease artist albums: %w", err)
+	bestMatch, err := searchArtistAlbums(artistID, albumName)
+	if err != nil {
+		return nil, err
 	}
-	if albumsResp.Code != 200 {
-		pdk.Log(pdk.LogDebug, fmt.Sprintf("artist albums returned code %d for artist %d", albumsResp.Code, artistID))
-		return nil, nil
-	}
-
-	// Find match by album name (artist already matched via artist ID)
-	bestMatch := findBestAlbumMatch(albumName, albumsResp.HotAlbums)
 
 	if bestMatch == nil || (bestMatch.PicURL == "" && bestMatch.ID == 0) {
-		pdk.Log(pdk.LogDebug, fmt.Sprintf("no matching album found for '%s' by '%s'", albumName, artistName))
+		pdk.Log(pdk.LogDebug, "no matching album found")
 		if err := kvSetWithTTL(cacheKey, cachedAlbumMatch{}, negativeCacheTTLSeconds); err != nil {
 			pdk.Log(pdk.LogWarn, "failed to cache negative album result: "+err.Error())
 		}
@@ -173,13 +163,57 @@ func resolveAlbumMatch(albumName, artistName string) (*cachedAlbumMatch, error) 
 	}
 
 	// Cache with standard TTL
-	ttl := getCacheTTLSeconds()
+	ttl := cacheTTLSeconds(configCacheTTLDays)
 	if err := kvSetWithTTL(cacheKey, match, ttl); err != nil {
 		pdk.Log(pdk.LogWarn, "failed to cache album match: "+err.Error())
 	}
 
-	pdk.Log(pdk.LogInfo, fmt.Sprintf("resolved album '%s' by '%s' → ID %d", albumName, artistName, bestMatch.ID))
 	return match, nil
+}
+
+// A later page can contain an exact match even if an earlier one
+// contains a deluxe edition. Never negative-cache an incomplete scan.
+func searchArtistAlbums(id int64, name string) (*neteaseAlbum, error) {
+	const pageSize, maxPages = 200, 10
+	matcher := newAlbumMatcher(name)
+	seen := map[int64]bool{}
+	offset := 0
+	for page := 0; page < maxPages; page++ {
+		path := fmt.Sprintf("/artist/album?id=%d&limit=%d", id, pageSize)
+		if offset > 0 {
+			path += fmt.Sprintf("&offset=%d", offset)
+		}
+		var resp neteaseArtistAlbumsResponse
+		if err := apiGet(path, &resp); err != nil {
+			return nil, fmt.Errorf("artist albums offset %d: %w", offset, err)
+		}
+		if resp.Code != 200 {
+			return nil, fmt.Errorf("artist albums offset %d returned code %d", offset, resp.Code)
+		}
+		before := len(seen)
+		for _, a := range resp.HotAlbums {
+			if a.ID <= 0 && a.PicURL == "" {
+				continue
+			}
+			seen[a.ID] = true
+			if matcher.consider(a) {
+				return matcher.best, nil
+			}
+		}
+		n := len(resp.HotAlbums)
+		more := n == pageSize
+		if resp.More != nil {
+			more = *resp.More
+		}
+		if !more {
+			return matcher.best, nil
+		}
+		if len(seen) == before {
+			return nil, fmt.Errorf("artist albums pagination stalled at offset %d", offset)
+		}
+		offset += n
+	}
+	return nil, fmt.Errorf("artist album search exceeded %d pages", maxPages)
 }
 
 // fetchAlbumDescription returns the editorial description of an album. The

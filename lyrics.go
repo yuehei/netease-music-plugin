@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -82,35 +83,45 @@ func formatLrcTimestamp(ms int) string {
 	return fmt.Sprintf("[%02d:%02d.%02d]", minutes, seconds, centis)
 }
 
-// mergeLrcByTimeline 把原文 LRC 与中文翻译按时间轴合并为单条歌词:
-// 时间戳一致的行合并为"原文（译文）",原文独有的行原样保留,翻译独有
-// 的行丢弃(网易云 lrc/tlyric 时间戳基本精确对齐)。时间戳精度差异
-// ([00:01.00] 与 [00:01.000])视为同一时间。翻译没有任何时间标签时,
-// 无法对齐,直接返回原文。
-func mergeLrcByTimeline(original, translated string) string {
-	// 部分上游部署可能返回 CRLF 行尾,先归一为 \n,避免 \r 残留在
-	// 合并行中间("text\r（译文）")。
+// Match each optional track to the original timestamps. A repeated chorus
+// can have several timestamps on a single line in any of the tracks.
+func mergeLrcByTimeline(original string, extras ...string) string {
 	original = normalizeLrcNewlines(original)
-	translated = normalizeLrcNewlines(translated)
-
-	transByMs := translationByTimestamp(translated)
-	if len(transByMs) == 0 {
+	var tracks []map[int64]string
+	for _, extra := range extras {
+		if extra == "" {
+			continue
+		}
+		if t := translationByTimestamp(normalizeLrcNewlines(extra)); len(t) > 0 {
+			tracks = append(tracks, t)
+		}
+	}
+	if len(tracks) == 0 {
 		return original
 	}
-
 	lines := strings.Split(original, "\n")
-	out := make([]string, 0, len(lines))
-	for _, line := range lines {
-		prefix, text, ms, ok := splitLrcTags(line)
+	for i, line := range lines {
+		prefix, text, times := splitLrcTags(line)
 		text = strings.TrimSpace(text)
-		if ok && text != "" {
-			if trans, found := transByMs[ms]; found {
-				line = prefix + text + "（" + trans + "）"
+		if text == "" || len(times) == 0 {
+			continue
+		}
+		parts := []string{text}
+		for _, track := range tracks {
+			for _, ms := range times {
+				if part, ok := track[ms]; ok {
+					if !slices.Contains(parts, part) {
+						parts = append(parts, part)
+					}
+					break
+				}
 			}
 		}
-		out = append(out, line)
+		if len(parts) > 1 {
+			lines[i] = prefix + text + "（" + strings.Join(parts[1:], "）（") + "）"
+		}
 	}
-	return strings.Join(out, "\n")
+	return strings.Join(lines, "\n")
 }
 
 // normalizeLrcNewlines 把 \r\n 与孤立的 \r 统一为 \n。
@@ -124,12 +135,15 @@ func normalizeLrcNewlines(s string) string {
 func translationByTimestamp(raw string) map[int64]string {
 	result := map[int64]string{}
 	for _, line := range strings.Split(raw, "\n") {
-		_, text, ms, ok := splitLrcTags(line)
-		if !ok || strings.TrimSpace(text) == "" {
+		_, text, times := splitLrcTags(line)
+		text = strings.TrimSpace(text)
+		if text == "" {
 			continue
 		}
-		if _, dup := result[ms]; !dup {
-			result[ms] = strings.TrimSpace(text)
+		for _, ms := range times {
+			if _, dup := result[ms]; !dup {
+				result[ms] = text
+			}
 		}
 	}
 	return result
@@ -139,11 +153,9 @@ func translationByTimestamp(raw string) map[int64]string {
 var lrcTagPattern = regexp.MustCompile(`^\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]`)
 
 // splitLrcTags 拆出 LRC 行开头的全部时间标签。返回标签前缀(原样)、
-// 剩余文本、第一个标签的毫秒数,以及是否存在时间标签。
-func splitLrcTags(line string) (prefix, text string, ms int64, ok bool) {
+// 剩余文本、所有时间标签对应的毫秒数。
+func splitLrcTags(line string) (prefix, text string, times []int64) {
 	rest := line
-	var firstMs int64
-	hadTag := false
 	for {
 		m := lrcTagPattern.FindStringSubmatch(rest)
 		if m == nil {
@@ -162,14 +174,10 @@ func splitLrcTags(line string) (prefix, text string, ms int64, ok bool) {
 		case 3: // .xxx → 毫秒
 			frac, _ = strconv.ParseInt(m[3], 10, 64)
 		}
-		if !hadTag {
-			firstMs = minutes*60000 + seconds*1000 + frac
-			hadTag = true
-		}
-		prefix += rest[:len(m[0])]
+		times = append(times, minutes*60000+seconds*1000+frac)
 		rest = rest[len(m[0]):]
 	}
-	return prefix, rest, firstMs, hadTag
+	return line[:len(line)-len(rest)], rest, times
 }
 
 // neteaseSongSearchResponse maps /search?type=1 (songs).
@@ -180,9 +188,16 @@ type neteaseSongSearchResponse struct {
 	} `json:"result"`
 }
 
-type neteaseSong struct {
-	ID   int64  `json:"id"`
+type songAlbum struct {
 	Name string `json:"name"`
+}
+type neteaseSong struct {
+	Duration int64     `json:"duration"`
+	Dt       int64     `json:"dt"`
+	Album    songAlbum `json:"album"`
+	Al       songAlbum `json:"al"`
+	ID       int64     `json:"id"`
+	Name     string    `json:"name"`
 	// /search returns `artists`; cloudsearch-style payloads use `ar`.
 	Artists []struct {
 		Name string `json:"name"`
@@ -198,6 +213,9 @@ type neteaseLyricResponse struct {
 	Lrc  struct {
 		Lyric string `json:"lyric"`
 	} `json:"lrc"`
+	Romalrc struct {
+		Lyric string `json:"lyric"`
+	} `json:"romalrc"`
 	Tlyric struct {
 		Lyric string `json:"lyric"`
 	} `json:"tlyric"`
@@ -218,7 +236,11 @@ func (s *neteaseSong) firstArtistName() string {
 // cachedSongID stores the resolved Netease song ID for an artist:title pair.
 // An empty SongID is a negative entry ("known to not exist").
 type cachedSongID struct {
-	SongID int64 `json:"songId"`
+	SongID        int64  `json:"songId"`
+	MatchedTitle  string `json:"matchedTitle,omitempty"`
+	MatchedArtist string `json:"matchedArtist,omitempty"`
+	MatchedAlbum  string `json:"matchedAlbum,omitempty"`
+	DurationMS    int64  `json:"durationMs,omitempty"`
 }
 
 // cachedLyrics stores the fetched lyric parts for a song. An entry with an
@@ -226,24 +248,22 @@ type cachedSongID struct {
 // library-relative path (from the lyrics request) so external tools can
 // write the lyrics back next to the source file.
 type cachedLyrics struct {
-	Text       string `json:"text,omitempty"`
-	Translated string `json:"translated,omitempty"`
-	Path       string `json:"path,omitempty"`
+	Text         string `json:"text,omitempty"`
+	Translated   string `json:"translated,omitempty"`
+	RomanChecked bool   `json:"romanChecked,omitempty"`
+	Romanized    string `json:"romanized,omitempty"`
+	Path         string `json:"path,omitempty"`
 }
 
-// resolveSongID maps an artist:title pair to a Netease song ID via
-// /search?type=1. Results are cached with the configured lyrics TTL (song
-// matching is fuzzier than artist matching, so entries expire instead of
-// living forever); "not found" is negative-cached for 2h to throttle retries.
-func resolveSongID(artistName, title string) (int64, error) {
-	cacheKey := "song:" + normalizeName(artistName) + ":" + normalizeName(title)
-
+func (q songQuery) resolveSongID() (int64, error) {
+	cacheKey := q.cacheKey()
 	var cached cachedSongID
 	if kvGet(cacheKey, &cached) {
+		pdk.Log(pdk.LogDebug, fmt.Sprintf("song cache hit id=%d", cached.SongID))
 		return cached.SongID, nil
 	}
 
-	keywords := strings.TrimSpace(artistName + " " + title)
+	keywords := strings.TrimSpace(q.artist + " " + q.title)
 	path := fmt.Sprintf("/search?keywords=%s&type=1&limit=5", url.QueryEscape(keywords))
 
 	var searchResp neteaseSongSearchResponse
@@ -251,48 +271,28 @@ func resolveSongID(artistName, title string) (int64, error) {
 		return 0, fmt.Errorf("Netease song search: %w", err)
 	}
 	if searchResp.Code != 200 {
-		return 0, fmt.Errorf("song search for '%s' returned code %d", keywords, searchResp.Code)
+		return 0, fmt.Errorf("song search returned code %d", searchResp.Code)
 	}
 
-	song := pickSongMatch(title, artistName, searchResp.Result.Songs)
+	song := q.pick(searchResp.Result.Songs)
 	if song == nil {
-		pdk.Log(pdk.LogDebug, "no song found for: "+keywords)
+		pdk.Log(pdk.LogDebug, "no song found")
 		if err := kvSetWithTTL(cacheKey, cachedSongID{}, negativeCacheTTLSeconds); err != nil {
 			pdk.Log(pdk.LogWarn, "failed to cache negative song result: "+err.Error())
 		}
 		return 0, nil
 	}
 
-	if err := kvSetWithTTL(cacheKey, cachedSongID{SongID: song.ID}, getLyricsCacheTTLSeconds()); err != nil {
+	entry := cachedSongID{
+		SongID: song.ID, MatchedTitle: song.Name, MatchedArtist: song.firstArtistName(),
+		MatchedAlbum: song.albumName(), DurationMS: song.durationMS(),
+	}
+	if err := kvSetWithTTL(cacheKey, entry, cacheTTLSeconds(configLyricsCacheTTLDays)); err != nil {
 		pdk.Log(pdk.LogWarn, "failed to cache song ID: "+err.Error())
 	} else {
-		pdk.Log(pdk.LogDebug, fmt.Sprintf("cached song ID: %s → %d", cacheKey, song.ID))
+		pdk.Log(pdk.LogDebug, fmt.Sprintf("cached song ID: %d", song.ID))
 	}
 	return song.ID, nil
-}
-
-// pickSongMatch selects the result whose title matches exactly (case
-// insensitive) and whose lead artist matches the queried artist, falling
-// back to the first result (Netease ranks by relevance).
-func pickSongMatch(title, artist string, songs []neteaseSong) *neteaseSong {
-	for i := range songs {
-		if !strings.EqualFold(songs[i].Name, title) {
-			continue
-		}
-		if artist == "" || containsFold(artist, songs[i].firstArtistName()) ||
-			containsFold(songs[i].firstArtistName(), artist) {
-			return &songs[i]
-		}
-	}
-	if len(songs) > 0 {
-		return &songs[0]
-	}
-	return nil
-}
-
-// containsFold reports whether s contains substr, case-insensitively.
-func containsFold(s, substr string) bool {
-	return strings.Contains(strings.ToLower(s), strings.ToLower(substr))
 }
 
 // fetchLyrics returns the song's lyrics (and Chinese translation when
@@ -301,26 +301,36 @@ func containsFold(s, substr string) bool {
 // lyrics") are cached with the configured lyrics TTL. trackPath (the
 // library-relative path of the requesting track, when available) is recorded
 // in the cache so external tools can write the lyrics back to the source file.
-func fetchLyrics(songID int64, trackPath string) (*cachedLyrics, error) {
+func fetchLyrics(songID int64, trackPath string, needRoman bool) (*cachedLyrics, error) {
 	cacheKey := fmt.Sprintf("lyrics:%d", songID)
 
 	var cached cachedLyrics
-	if kvGet(cacheKey, &cached) {
-		pdk.Log(pdk.LogDebug, "lyrics cache hit: "+cacheKey)
+	hit := kvGet(cacheKey, &cached)
+	if hit && (!needRoman || cached.RomanChecked || cached.Romanized != "" || cached.Text == "") {
+		pdk.Log(pdk.LogDebug, "lyrics cache hit")
 		return &cached, nil
 	}
 
+	if hit && trackPath == "" {
+		trackPath = cached.Path
+	}
 	paths := []string{
 		fmt.Sprintf("/lyric/new?id=%d", songID),
 		fmt.Sprintf("/lyric?id=%d", songID),
 	}
+	var fetchErr error
 	for _, path := range paths {
 		var lyricResp neteaseLyricResponse
 		if err := apiGet(path, &lyricResp); err != nil {
-			return nil, fmt.Errorf("Netease lyrics: %w", err)
+			if errors.Is(err, errNoAPIEndpoint) {
+				fetchErr = err
+				break
+			}
+			fetchErr = fmt.Errorf("Netease lyrics: %w", err)
+			continue
 		}
 		if lyricResp.Code != 200 {
-			pdk.Log(pdk.LogDebug, fmt.Sprintf("lyrics endpoint %s returned code %d for song %d", path, lyricResp.Code, songID))
+			fetchErr = fmt.Errorf("lyrics endpoint %s returned code %d", path, lyricResp.Code)
 			continue
 		}
 		if strings.TrimSpace(lyricResp.Lrc.Lyric) == "" {
@@ -328,11 +338,13 @@ func fetchLyrics(songID int64, trackPath string) (*cachedLyrics, error) {
 		}
 
 		lyrics := &cachedLyrics{
-			Text:       normalizeLrc(lyricResp.Lrc.Lyric),
-			Translated: normalizeLrc(lyricResp.Tlyric.Lyric),
-			Path:       trackPath,
+			Text:         normalizeLrc(lyricResp.Lrc.Lyric),
+			Translated:   normalizeLrc(lyricResp.Tlyric.Lyric),
+			RomanChecked: true,
+			Romanized:    normalizeLrc(lyricResp.Romalrc.Lyric),
+			Path:         trackPath,
 		}
-		if err := kvSetWithTTL(cacheKey, lyrics, getLyricsCacheTTLSeconds()); err != nil {
+		if err := kvSetWithTTL(cacheKey, lyrics, cacheTTLSeconds(configLyricsCacheTTLDays)); err != nil {
 			pdk.Log(pdk.LogWarn, "failed to cache lyrics: "+err.Error())
 		} else {
 			pdk.Log(pdk.LogDebug, fmt.Sprintf("cached lyrics: %s", cacheKey))
@@ -340,9 +352,15 @@ func fetchLyrics(songID int64, trackPath string) (*cachedLyrics, error) {
 		return lyrics, nil
 	}
 
-	// No lyrics on either endpoint: negative-cache to avoid refetching.
+	if hit {
+		return &cached, nil
+	}
+	// Only two successful empty responses establish a cacheable miss.
+	if fetchErr != nil {
+		return nil, fetchErr
+	}
 	pdk.Log(pdk.LogDebug, fmt.Sprintf("no lyrics found for song %d", songID))
-	if err := kvSetWithTTL(cacheKey, cachedLyrics{}, getLyricsCacheTTLSeconds()); err != nil {
+	if err := kvSetWithTTL(cacheKey, cachedLyrics{}, cacheTTLSeconds(configLyricsCacheTTLDays)); err != nil {
 		pdk.Log(pdk.LogWarn, "failed to cache negative lyrics: "+err.Error())
 	}
 	return &cachedLyrics{}, nil

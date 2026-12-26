@@ -97,7 +97,7 @@ var _ = Describe("artist", func() {
 			m, err := parseArtistOverrides([]byte(`{" 周杰伦 ;Jay Chou": 6452, "Radiohead": "72161"}`))
 			Expect(err).ToNot(HaveOccurred())
 			Expect(m).To(Equal(map[string]int64{
-				"周杰伦":     6452,
+				"周杰伦":       6452,
 				"jay chou":  6452,
 				"radiohead": 72161,
 			}))
@@ -218,13 +218,32 @@ var _ = Describe("artist", func() {
 	})
 
 	Describe("resolveArtistID with overrides", func() {
+		BeforeEach(func() { host.ConfigMock.On("Get", configArtistExactMatch).Return("", false) })
+		It("keys album artwork and descriptions by the manual artist ID", func() {
+			setupOverridesFile(`{"周杰伦":6452}`)
+			Expect(albumCacheKey("album", "周杰伦", "范特西")).To(Equal("album_manual:6452:范特西"))
+			Expect(albumCacheKey("album_info", "周杰伦", "范特西")).To(Equal("album_info_manual:6452:范特西"))
+		})
+
+		It("searches again after removing a manual mapping", func() {
+			mockAPIConfig()
+			host.KVStoreMock.On("Get", "artist:a").Return(mustMarshal(cachedArtistID{Manual: true, ArtistID: 1}), true, nil)
+			resp := neteaseArtistSearchResponse{Code: 200}
+			resp.Result.Artists = []neteaseArtist{{Name: "A", ID: 2}}
+			mockHTTPJSON("/search?", resp)
+			host.KVStoreMock.On("Set", "artist:a", mustMarshal(cachedArtistID{ArtistID: 2})).Return(nil)
+			id, err := resolveArtistID("A")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(id).To(Equal(int64(2)))
+		})
+
 		It("returns the override ID and updates a stale cache entry", func() {
 			// Cache holds a wrong ID from an earlier fuzzy match; the override
 			// must win and overwrite it.
 			setupOverridesFile(`{"周杰伦": 6452}`)
 			host.KVStoreMock.On("Get", "artist:周杰伦").Return(mustMarshal(cachedArtistID{ArtistID: 111}), true, nil)
 
-			updated := mustMarshal(cachedArtistID{ArtistID: testArtistID})
+			updated := mustMarshal(cachedArtistID{Manual: true, ArtistID: testArtistID})
 			host.KVStoreMock.On("Set", "artist:周杰伦", updated).Return(nil)
 
 			id, err := resolveArtistID("周杰伦")
@@ -234,7 +253,7 @@ var _ = Describe("artist", func() {
 
 		It("does not rewrite the cache when it already matches the override", func() {
 			setupOverridesFile(`{"周杰伦": 6452}`)
-			host.KVStoreMock.On("Get", "artist:周杰伦").Return(mustMarshal(cachedArtistID{ArtistID: testArtistID}), true, nil)
+			host.KVStoreMock.On("Get", "artist:周杰伦").Return(mustMarshal(cachedArtistID{Manual: true, ArtistID: testArtistID}), true, nil)
 
 			// No Set expectation: an unexpected call would panic the mock.
 
@@ -246,7 +265,7 @@ var _ = Describe("artist", func() {
 		It("returns the override ID without searching on cache miss", func() {
 			setupOverridesFile(`{"周杰伦": 6452}`)
 			host.KVStoreMock.On("Get", "artist:周杰伦").Return([]byte(nil), false, nil)
-			host.KVStoreMock.On("Set", "artist:周杰伦", mustMarshal(cachedArtistID{ArtistID: testArtistID})).Return(nil)
+			host.KVStoreMock.On("Set", "artist:周杰伦", mustMarshal(cachedArtistID{Manual: true, ArtistID: testArtistID})).Return(nil)
 
 			// No HTTP mock registered: an unexpected Send would panic the mock.
 
@@ -258,7 +277,7 @@ var _ = Describe("artist", func() {
 		It("matches a registered alias to the same Netease ID", func() {
 			setupOverridesFile(`{"周杰伦;Jay Chou": 6452}`)
 			host.KVStoreMock.On("Get", "artist:jay chou").Return([]byte(nil), false, nil)
-			host.KVStoreMock.On("Set", "artist:jay chou", mustMarshal(cachedArtistID{ArtistID: testArtistID})).Return(nil)
+			host.KVStoreMock.On("Set", "artist:jay chou", mustMarshal(cachedArtistID{Manual: true, ArtistID: testArtistID})).Return(nil)
 
 			id, err := resolveArtistID("Jay Chou")
 			Expect(err).ToNot(HaveOccurred())
@@ -268,7 +287,7 @@ var _ = Describe("artist", func() {
 
 	Describe("resolveArtistID with exact-match-only", func() {
 		It("skips fuzzy matches and negative-caches instead of guessing", func() {
-			host.KVStoreMock.On("Get", "artist:taylor swift").Return([]byte(nil), false, nil)
+			host.KVStoreMock.On("Get", "artist:taylor swift").Return(mustMarshal(cachedArtistID{ArtistID: 1}), true, nil)
 			host.ConfigMock.On("Get", configArtistExactMatch).Return("true", true)
 			mockAPIConfig()
 
@@ -278,7 +297,7 @@ var _ = Describe("artist", func() {
 
 			// Fuzzy fallback must not persist a wrong ID: negative cache only.
 			host.KVStoreMock.On("SetWithTTL", "artist:taylor swift",
-				mustMarshal(cachedArtistID{ArtistID: 0}), int64(negativeCacheTTLSeconds)).Return(nil)
+				mustMarshal(cachedArtistID{ExactOnly: true}), int64(negativeCacheTTLSeconds)).Return(nil)
 
 			id, err := resolveArtistID("Taylor Swift")
 			Expect(err).ToNot(HaveOccurred())
@@ -294,7 +313,7 @@ var _ = Describe("artist", func() {
 			searchResp.Result.Artists = []neteaseArtist{{Name: "Taylor", ID: 1}, {Name: "Taylor Swift", ID: testArtistID}}
 			mockHTTPJSON("/search?keywords=", searchResp)
 
-			host.KVStoreMock.On("Set", "artist:taylor swift", mustMarshal(cachedArtistID{ArtistID: testArtistID})).Return(nil)
+			host.KVStoreMock.On("Set", "artist:taylor swift", mustMarshal(cachedArtistID{ExactOnly: true, ArtistID: testArtistID})).Return(nil)
 
 			id, err := resolveArtistID("Taylor Swift")
 			Expect(err).ToNot(HaveOccurred())
@@ -459,7 +478,7 @@ var _ = Describe("artist", func() {
 			cached := []neteaseArtist{{Name: "杨宗纬", ID: 6066}}
 			host.KVStoreMock.On("Get", "simi:6452").Return(mustMarshal(cached), true, nil)
 
-			result, err := fetchSimilarArtists(testArtistID)
+			result, err := fetchSimilarArtists(testArtistID, "test-token")
 			Expect(err).ToNot(HaveOccurred())
 			Expect(result).To(HaveLen(1))
 			Expect(result[0].Name).To(Equal("杨宗纬"))
@@ -478,7 +497,7 @@ var _ = Describe("artist", func() {
 
 			host.KVStoreMock.On("SetWithTTL", "simi:6452", mock.Anything, mock.Anything).Return(nil)
 
-			result, err := fetchSimilarArtists(testArtistID)
+			result, err := fetchSimilarArtists(testArtistID, "test-token")
 			Expect(err).ToNot(HaveOccurred())
 			Expect(result).To(HaveLen(2))
 		})
@@ -489,7 +508,7 @@ var _ = Describe("artist", func() {
 
 			mockHTTPJSON("/simi/artist?id=6452", neteaseSimiArtistResponse{Code: 301})
 
-			result, err := fetchSimilarArtists(testArtistID)
+			result, err := fetchSimilarArtists(testArtistID, "test-token")
 			Expect(err).ToNot(HaveOccurred())
 			Expect(result).To(BeEmpty())
 		})
@@ -521,6 +540,7 @@ var _ = Describe("artist", func() {
 				}
 				return s
 			}
+			topResp.Songs = append(topResp.Songs, song(""))
 			topResp.Songs = append(topResp.Songs, song("布拉格广场", "蔡依林", "周杰伦"))
 			topResp.Songs = append(topResp.Songs, song("晴天", "周杰伦"))
 			topResp.Songs = append(topResp.Songs, song("稻香", "周杰伦"))

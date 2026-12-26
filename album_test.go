@@ -27,7 +27,16 @@ var _ = Describe("album", func() {
 		})
 	})
 
-	Describe("findBestAlbumMatch", func() {
+	Describe("albumMatcher", func() {
+		findBestAlbumMatch := func(name string, albums []neteaseAlbum) *neteaseAlbum {
+			m := newAlbumMatcher(name)
+			for _, a := range albums {
+				if m.consider(a) {
+					break
+				}
+			}
+			return m.best
+		}
 		It("returns exact match on album name", func() {
 			results := []neteaseAlbum{
 				{Name: "Fantasy", ID: 1},
@@ -71,6 +80,11 @@ var _ = Describe("album", func() {
 			Expect(match).To(BeNil())
 		})
 
+		It("distinguishes short Chinese names and handles full-width edition suffixes", func() {
+			results := []neteaseAlbum{{Name: "七里香", ID: 1}}
+			Expect(findBestAlbumMatch("七里", results)).To(BeNil())
+			Expect(findBestAlbumMatch("七里香（纪念版）", results).ID).To(Equal(int64(1)))
+		})
 		It("returns nil when nothing matches", func() {
 			results := []neteaseAlbum{
 				{Name: "Something Else", ID: 1},
@@ -79,7 +93,15 @@ var _ = Describe("album", func() {
 		})
 	})
 
+	It("uses separate album caches for exact artist matching", func() {
+		host.ConfigMock.On("Get", configArtistExactMatch).Return("true", true)
+		mockArtistMatchConfig()
+		Expect(albumCacheKey("album", "A", "B")).To(Equal("album_exact:a:b"))
+		Expect(albumCacheKey("album_info", "A", "B")).To(Equal("album_info_exact:a:b"))
+	})
+
 	Describe("resolveAlbumMatch", func() {
+		BeforeEach(mockArtistMatchConfig)
 		It("returns cached match", func() {
 			cached := cachedAlbumMatch{AlbumID: 18915, ArtworkURL: "https://img/album.jpg"}
 			host.KVStoreMock.On("Get", "album:周杰伦:范特西").Return(mustMarshal(cached), true, nil)

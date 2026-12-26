@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/navidrome/navidrome/plugins/pdk/go/host"
@@ -27,9 +28,15 @@ func getAPIEndpoints() []string {
 	endpoints := make([]string, 0, len(parts))
 	for _, p := range parts {
 		p = strings.TrimRight(strings.TrimSpace(p), "/")
-		if p != "" {
-			endpoints = append(endpoints, p)
+		if p == "" || slices.Contains(endpoints, p) {
+			continue
 		}
+		u, err := url.Parse(p)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || strings.ContainsAny(p, "?#") {
+			pdk.Log(pdk.LogWarn, "ignoring invalid API base URL: use http(s) without credentials, query or fragment")
+			continue
+		}
+		endpoints = append(endpoints, p)
 	}
 	return endpoints
 }
@@ -52,12 +59,28 @@ var retryableAPICodes = map[int]bool{
 // on failure. Returns nil when no endpoint is configured.
 func shuffledAPIEndpoints() []string {
 	endpoints := getAPIEndpoints()
-	perm := rand.Perm(len(endpoints))
-	out := make([]string, 0, len(endpoints))
-	for _, i := range perm {
-		out = append(out, endpoints[i])
+	rand.Shuffle(len(endpoints), func(i, j int) { endpoints[i], endpoints[j] = endpoints[j], endpoints[i] })
+	return endpoints
+}
+
+// Use real requests as passive probes. The shared cache expires failed
+// mirrors automatically, so no timers or background traffic are needed.
+const mirrorCooldownSeconds int64 = 60
+
+func healthyEndpoints(endpoints []string) []string {
+	if len(endpoints) < 2 {
+		return endpoints
 	}
-	return out
+	ready := make([]string, 0, len(endpoints))
+	for _, ep := range endpoints {
+		if down, err := host.CacheHas("mirror:" + ep); err != nil || !down {
+			ready = append(ready, ep)
+		}
+	}
+	if len(ready) == 0 {
+		return endpoints[:1]
+	}
+	return ready
 }
 
 // getMusicU returns the configured Netease MUSIC_U cookie value, or "" when
@@ -81,55 +104,74 @@ const maxEndpointAttempts = 2
 // Up to maxEndpointAttempts mirrors are tried in random order: when a mirror
 // is unreachable (transport error or non-200 HTTP status) or rate-limited
 // (API code in retryableAPICodes) ONE other mirror is tried, and an error is
-// returned when the attempt budget is exhausted. When a MUSIC_U cookie is
-// configured it is passed via the `cookie` query parameter, which the API
-// service forwards to Netease. Callers must check the response `code` field
-// for non-retryable API-level errors (e.g. 301 = login required).
-func apiGet(path string, target any) error {
+// returned when the attempt budget is exhausted.
+func apiGet[T any](path string, target *T) error {
+	return apiRequest(path, target, "")
+}
+
+func apiRequest[T any](path string, target *T, musicU string) error {
 	endpoints := shuffledAPIEndpoints()
 	if len(endpoints) == 0 {
 		pdk.Log(pdk.LogWarn, "api_endpoints not configured: set at least one API endpoint in the plugin settings")
 		return errNoAPIEndpoint
 	}
+	multiple := len(endpoints) > 1
+	endpoints = healthyEndpoints(endpoints)
 	if len(endpoints) > maxEndpointAttempts {
 		endpoints = endpoints[:maxEndpointAttempts]
 	}
 
-	cookieParam := ""
-	if musicU := getMusicU(); musicU != "" {
-		sep := "?"
-		if strings.Contains(path, "?") {
-			sep = "&"
-		}
-		cookieParam = sep + "cookie=" + url.QueryEscape("MUSIC_U="+musicU)
+	if strings.ContainsAny(musicU, ";\r\n") {
+		return errors.New("invalid MUSIC_U: supply only the cookie value")
 	}
-
 	var lastErr error
-	for _, endpoint := range endpoints {
-		reqURL := endpoint + path + cookieParam
-		pdk.Log(pdk.LogDebug, "fetching Netease API: "+endpoint+path)
+	for i, endpoint := range endpoints {
+		reqURL := endpoint + path
+		// Host errors may include the entire URL, private query and credentials.
+		attempt := fmt.Sprintf("attempt %d", i+1)
 
-		body, statusCode, err := httpGet(reqURL)
+		body, statusCode, err := httpGet(reqURL, musicU)
+		cooldown := err != nil || statusCode == 429 || statusCode >= 500
 		switch {
 		case err != nil:
-			lastErr = fmt.Errorf("%s: request failed: %w", endpoint, err)
+			lastErr = fmt.Errorf("%s: request failed, check connectivity and allowed hosts", attempt)
 		case statusCode != 200:
-			lastErr = fmt.Errorf("%s: returned status %d", endpoint, statusCode)
+			lastErr = fmt.Errorf("%s: returned status %d", attempt, statusCode)
 		default:
 			var head struct {
 				Code int `json:"code"`
 			}
-			if jsonErr := json.Unmarshal(body, &head); jsonErr == nil && retryableAPICodes[head.Code] {
-				lastErr = fmt.Errorf("%s: rate limited (code %d)", endpoint, head.Code)
+			if jsonErr := json.Unmarshal(body, &head); jsonErr != nil || head.Code == 0 {
+				lastErr = fmt.Errorf("%s: missing or invalid response code", attempt)
+				cooldown = true
 				break
 			}
-			if jsonErr := json.Unmarshal(body, target); jsonErr != nil {
-				lastErr = fmt.Errorf("%s: failed to parse response: %w", endpoint, jsonErr)
+			if retryableAPICodes[head.Code] {
+				cooldown = true
+				lastErr = fmt.Errorf("%s: rate limited (code %d)", attempt, head.Code)
 				break
 			}
+			if multiple && head.Code >= 500 && head.Code < 600 {
+				cooldown = true
+				lastErr = fmt.Errorf("%s: upstream code %d", attempt, head.Code)
+				break
+			}
+			var result T
+			if jsonErr := json.Unmarshal(body, &result); jsonErr != nil {
+				cooldown = true
+				lastErr = fmt.Errorf("%s: invalid response format", attempt)
+				break
+			}
+			if multiple && head.Code == 200 {
+				_ = host.CacheRemove("mirror:" + endpoint)
+			}
+			*target = result
 			return nil
 		}
-		pdk.Log(pdk.LogDebug, "endpoint attempt failed, trying next: "+lastErr.Error())
+		if multiple && cooldown {
+			_ = host.CacheSetInt("mirror:"+endpoint, 1, mirrorCooldownSeconds)
+		}
+		pdk.Log(pdk.LogDebug, "endpoint attempt failed: "+lastErr.Error())
 	}
 	return fmt.Errorf("endpoint attempts exhausted: %w", lastErr)
 }
@@ -148,20 +190,10 @@ func isOptInEnabled(key string) bool {
 	return exists && val == "true"
 }
 
-func getCacheTTLSeconds() int64 {
-	days, exists := host.ConfigGetInt(configCacheTTLDays)
+func cacheTTLSeconds(key string) int64 {
+	days, exists := host.ConfigGetInt(key)
 	if !exists || days <= 0 {
 		days = defaultCacheTTL
-	}
-	return days * 24 * 60 * 60
-}
-
-// getLyricsCacheTTLSeconds returns the TTL for lyrics-related cache entries
-// (song ID mappings and lyric texts), independent of the metadata cache TTL.
-func getLyricsCacheTTLSeconds() int64 {
-	days, exists := host.ConfigGetInt(configLyricsCacheTTLDays)
-	if !exists || days <= 0 {
-		days = defaultLyricsCacheTTL
 	}
 	return days * 24 * 60 * 60
 }
@@ -169,7 +201,7 @@ func getLyricsCacheTTLSeconds() int64 {
 func kvGet(key string, target any) bool {
 	data, exists, err := host.KVStoreGet(key)
 	if err != nil {
-		pdk.Log(pdk.LogWarn, "KVStore error for key "+key+": "+err.Error())
+		pdk.Log(pdk.LogWarn, "KVStore read failed")
 		return false
 	}
 	if !exists {
@@ -204,31 +236,22 @@ func clampLimit(limit, total int) int {
 	return limit
 }
 
-func httpGet(rawURL string) ([]byte, int32, error) {
+func httpGet(rawURL, musicU string) ([]byte, int32, error) {
+	headers := map[string]string{"User-Agent": userAgent}
+	if musicU != "" {
+		headers["Cookie"] = "MUSIC_U=" + musicU
+	}
 	resp, err := host.HTTPSend(host.HTTPRequest{
-		Method:    "GET",
-		URL:       rawURL,
-		Headers:   map[string]string{"User-Agent": userAgent},
-		TimeoutMs: httpTimeoutMs,
+		Method:            "GET",
+		URL:               rawURL,
+		Headers:           headers,
+		NoFollowRedirects: musicU != "",
+		TimeoutMs:         httpTimeoutMs,
 	})
 	if err != nil {
 		return nil, 0, err
 	}
 	return resp.Body, resp.StatusCode, nil
-}
-
-func httpGetJSON(rawURL string, target any) error {
-	body, statusCode, err := httpGet(rawURL)
-	if err != nil {
-		return fmt.Errorf("request failed: %w", err)
-	}
-	if statusCode != 200 {
-		return fmt.Errorf("returned status %d", statusCode)
-	}
-	if err := json.Unmarshal(body, target); err != nil {
-		return fmt.Errorf("failed to parse response: %w", err)
-	}
-	return nil
 }
 
 func normalizeName(name string) string {

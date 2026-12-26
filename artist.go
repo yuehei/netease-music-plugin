@@ -6,8 +6,8 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/navidrome/navidrome/plugins/pdk/go/metadata"
 	"github.com/navidrome/navidrome/plugins/pdk/go/pdk"
+	"github.com/navidrome/navidrome/plugins/pdk/go/types"
 )
 
 type neteaseArtist struct {
@@ -51,7 +51,9 @@ type neteaseSimiArtistResponse struct {
 }
 
 type cachedArtistID struct {
-	ArtistID int64 `json:"artistId"`
+	ArtistID  int64 `json:"artistId"`
+	ExactOnly bool  `json:"exactOnly,omitempty"`
+	Manual    bool  `json:"manual,omitempty"`
 }
 
 // cachedArtistPage stores the artist detail fields shared by the biography
@@ -64,16 +66,16 @@ type cachedArtistPage struct {
 // readCachedArtistID returns the cached resolution for cacheKey. The second
 // return value reports whether any cache entry exists — including negative
 // entries (ArtistID == 0), which mean "known to not exist", not "missing".
-func readCachedArtistID(cacheKey string) (int64, bool) {
+func readCachedArtistID(cacheKey string, exactOnly, manual bool) (int64, bool) {
 	var cached cachedArtistID
-	if !kvGet(cacheKey, &cached) {
+	if !kvGet(cacheKey, &cached) || cached.ExactOnly != exactOnly || cached.Manual != manual {
 		return 0, false
 	}
 	if cached.ArtistID == 0 {
-		pdk.Log(pdk.LogDebug, "artist ID negative cache hit: "+cacheKey)
+		pdk.Log(pdk.LogDebug, "artist ID negative cache hit")
 		return 0, true
 	}
-	pdk.Log(pdk.LogDebug, "artist ID cache hit: "+cacheKey)
+	pdk.Log(pdk.LogDebug, "artist ID cache hit")
 	return cached.ArtistID, true
 }
 
@@ -94,35 +96,24 @@ func resolveArtistID(artistName string) (int64, error) {
 
 	// Check cache
 	cacheKey := "artist:" + normalized
+	// Keep the exporter-compatible key, but never reuse a match from another mode.
+	exactOnly := isOptInEnabled(configArtistExactMatch)
 
 	// Manual overrides take precedence over both the cache (which may hold a
 	// wrong ID from an earlier fuzzy match) and search results, and refresh
 	// the cache so all capability paths use the corrected ID.
 	if id, ok := artistOverrideCache.get(normalized); ok {
-		if cachedID, cached := readCachedArtistID(cacheKey); !cached || cachedID != id {
-			if err := kvSet(cacheKey, cachedArtistID{ArtistID: id}); err != nil {
+		if cachedID, cached := readCachedArtistID(cacheKey, exactOnly, true); !cached || cachedID != id {
+			if err := kvSet(cacheKey, cachedArtistID{ExactOnly: exactOnly, Manual: true, ArtistID: id}); err != nil {
 				pdk.Log(pdk.LogWarn, "failed to cache override artist ID: "+err.Error())
 			} else {
-				pdk.Log(pdk.LogDebug, fmt.Sprintf("updated artist ID cache from override: %s → %d", cacheKey, id))
+				pdk.Log(pdk.LogDebug, fmt.Sprintf("updated artist ID cache from override: %d", id))
 			}
 		}
 		return id, nil
 	}
 
-	if id, ok := readCachedArtistID(cacheKey); ok {
-		return id, nil
-	}
-
-	return resolveArtistIDFetch(cacheKey, artistName, normalized)
-}
-
-// resolveArtistIDFetch performs the actual /search lookup and cache writes.
-// The caller has already missed both the override and the KV cache.
-func resolveArtistIDFetch(cacheKey, artistName, normalized string) (int64, error) {
-	// Double-check: a concurrent instance may have populated the cache in
-	// the meantime (cross-instance waiting is not possible — see the note
-	// above resolveArtistID).
-	if id, ok := readCachedArtistID(cacheKey); ok {
+	if id, ok := readCachedArtistID(cacheKey, exactOnly, false); ok {
 		return id, nil
 	}
 
@@ -140,20 +131,8 @@ func resolveArtistIDFetch(cacheKey, artistName, normalized string) (int64, error
 		// mirrors inside apiGet, so reaching here means a non-retryable
 		// code. Return an error without negative-caching, so the next scan
 		// retries instead of treating the artist as missing.
-		return 0, fmt.Errorf("artist search for '%s' returned code %d", artistName, searchResp.Code)
+		return 0, fmt.Errorf("artist search returned code %d", searchResp.Code)
 	}
-	if len(searchResp.Result.Artists) == 0 {
-		// Genuine "no result": negative-cache for 2h to throttle retries
-		// for obscure names.
-		pdk.Log(pdk.LogDebug, "no artist found for: "+artistName)
-		if err := kvSetWithTTL(cacheKey, cachedArtistID{ArtistID: 0}, negativeCacheTTLSeconds); err != nil {
-			pdk.Log(pdk.LogWarn, "failed to cache negative artist result: "+err.Error())
-		} else {
-			pdk.Log(pdk.LogDebug, "cached negative artist ID: "+cacheKey)
-		}
-		return 0, nil
-	}
-
 	// Find best match by name similarity
 	bestMatch := findBestArtistMatch(artistName, searchResp.Result.Artists)
 
@@ -163,33 +142,32 @@ func resolveArtistIDFetch(cacheKey, artistName, normalized string) (int64, error
 	// Pairing this switch with a second agent yields better overall match
 	// accuracy: Netease only supplies IDs for names it can match exactly,
 	// and everything else is scraped by the agent that handles it best.
-	if bestMatch != nil && isOptInEnabled(configArtistExactMatch) && normalizeName(bestMatch.Name) != normalized {
-		pdk.Log(pdk.LogInfo, fmt.Sprintf("no exact match for '%s' (exact-match-only enabled), skipping to next agent", artistName))
+	if bestMatch != nil && exactOnly && normalizeName(bestMatch.Name) != normalized {
+		pdk.Log(pdk.LogDebug, "no exact artist match, skipping to next agent")
 		bestMatch = nil
 	}
 
-	if bestMatch == nil {
-		pdk.Log(pdk.LogDebug, "no matching artist found for: "+artistName)
-		if err := kvSetWithTTL(cacheKey, cachedArtistID{ArtistID: 0}, negativeCacheTTLSeconds); err != nil {
+	if bestMatch == nil || bestMatch.ID <= 0 {
+		pdk.Log(pdk.LogDebug, "no matching artist found")
+		if err := kvSetWithTTL(cacheKey, cachedArtistID{ExactOnly: exactOnly}, negativeCacheTTLSeconds); err != nil {
 			pdk.Log(pdk.LogWarn, "failed to cache negative artist result: "+err.Error())
 		} else {
-			pdk.Log(pdk.LogDebug, "cached negative artist ID: "+cacheKey)
+			pdk.Log(pdk.LogDebug, "cached negative artist ID")
 		}
 		return 0, nil
 	}
 
 	if normalizeName(bestMatch.Name) != normalized {
-		pdk.Log(pdk.LogInfo, fmt.Sprintf("no exact match for '%s', using best candidate '%s' (ID %d)", artistName, bestMatch.Name, bestMatch.ID))
+		pdk.Log(pdk.LogDebug, "no exact artist match, using first candidate")
 	}
 
 	// Cache permanently
-	if err := kvSet(cacheKey, cachedArtistID{ArtistID: bestMatch.ID}); err != nil {
+	if err := kvSet(cacheKey, cachedArtistID{ExactOnly: exactOnly, ArtistID: bestMatch.ID}); err != nil {
 		pdk.Log(pdk.LogWarn, "failed to cache artist ID: "+err.Error())
 	} else {
-		pdk.Log(pdk.LogDebug, fmt.Sprintf("cached artist ID: %s → %d", cacheKey, bestMatch.ID))
+		pdk.Log(pdk.LogDebug, fmt.Sprintf("cached artist ID: %d", bestMatch.ID))
 	}
 
-	pdk.Log(pdk.LogInfo, fmt.Sprintf("resolved artist '%s' → ID %d", artistName, bestMatch.ID))
 	return bestMatch.ID, nil
 }
 
@@ -215,7 +193,7 @@ func fetchArtistPage(artistID int64) (*cachedArtistPage, error) {
 
 	var cached cachedArtistPage
 	if kvGet(cacheKey, &cached) {
-		pdk.Log(pdk.LogDebug, "page cache hit: "+cacheKey)
+		pdk.Log(pdk.LogDebug, "page cache hit")
 		return &cached, nil
 	}
 
@@ -239,7 +217,7 @@ func fetchArtistPage(artistID int64) (*cachedArtistPage, error) {
 		page.ImageURL = artist.Cover
 	}
 
-	if err := kvSetWithTTL(cacheKey, page, getCacheTTLSeconds()); err != nil {
+	if err := kvSetWithTTL(cacheKey, page, cacheTTLSeconds(configCacheTTLDays)); err != nil {
 		pdk.Log(pdk.LogWarn, "failed to cache page data: "+err.Error())
 	}
 
@@ -249,19 +227,19 @@ func fetchArtistPage(artistID int64) (*cachedArtistPage, error) {
 // fetchSimilarArtists calls /simi/artist, which requires a logged-in cookie.
 // When the API reports "login required" (or any non-200 code), it degrades
 // gracefully and returns an empty list.
-func fetchSimilarArtists(artistID int64) ([]neteaseArtist, error) {
+func fetchSimilarArtists(artistID int64, musicU string) ([]neteaseArtist, error) {
 	cacheKey := fmt.Sprintf("simi:%d", artistID)
 
 	var cached []neteaseArtist
 	if kvGet(cacheKey, &cached) {
-		pdk.Log(pdk.LogDebug, "similar artists cache hit: "+cacheKey)
+		pdk.Log(pdk.LogDebug, "similar artists cache hit")
 		return cached, nil
 	}
 
 	path := fmt.Sprintf("/simi/artist?id=%d", artistID)
 
 	var simiResp neteaseSimiArtistResponse
-	if err := apiGet(path, &simiResp); err != nil {
+	if err := apiRequest(path, &simiResp, musicU); err != nil {
 		return nil, fmt.Errorf("Netease similar artists: %w", err)
 	}
 	if simiResp.Code != 200 {
@@ -274,7 +252,7 @@ func fetchSimilarArtists(artistID int64) ([]neteaseArtist, error) {
 	if artists == nil {
 		artists = []neteaseArtist{}
 	}
-	if err := kvSetWithTTL(cacheKey, artists, getCacheTTLSeconds()); err != nil {
+	if err := kvSetWithTTL(cacheKey, artists, cacheTTLSeconds(configCacheTTLDays)); err != nil {
 		pdk.Log(pdk.LogWarn, "failed to cache similar artists: "+err.Error())
 	}
 
@@ -283,7 +261,7 @@ func fetchSimilarArtists(artistID int64) ([]neteaseArtist, error) {
 
 // fetchTopSongs returns the artist's hot songs (up to ~50) from
 // /artist/top/song. Artist names of a track are joined with " / ".
-func fetchTopSongs(artistID int64, count int) ([]metadata.SongRef, error) {
+func fetchTopSongs(artistID int64, count int) ([]types.SongRef, error) {
 	path := fmt.Sprintf("/artist/top/song?id=%d", artistID)
 
 	var topResp neteaseTopSongResponse
@@ -295,9 +273,9 @@ func fetchTopSongs(artistID int64, count int) ([]metadata.SongRef, error) {
 		return nil, nil
 	}
 
-	songs := make([]metadata.SongRef, 0, min(count, len(topResp.Songs)))
-	for i, s := range topResp.Songs {
-		if i >= count {
+	songs := make([]types.SongRef, 0, min(count, len(topResp.Songs)))
+	for _, s := range topResp.Songs {
+		if len(songs) >= count {
 			break
 		}
 		if s.Name == "" {
@@ -307,7 +285,7 @@ func fetchTopSongs(artistID int64, count int) ([]metadata.SongRef, error) {
 		for _, a := range s.Artists {
 			names = append(names, a.Name)
 		}
-		songs = append(songs, metadata.SongRef{
+		songs = append(songs, types.SongRef{
 			Name:   s.Name,
 			Artist: strings.Join(names, " / "),
 		})

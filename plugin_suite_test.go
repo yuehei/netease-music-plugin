@@ -45,7 +45,6 @@ func resetMocks() {
 	host.ConfigMock.On("Get", configArtistImages).Return("", false).Maybe()
 	host.ConfigMock.On("Get", configSimilarArtists).Return("", false).Maybe()
 	host.ConfigMock.On("Get", configTopSongs).Return("", false).Maybe()
-	host.ConfigMock.On("Get", configAlbumImages).Return("", false).Maybe()
 	host.ConfigMock.On("Get", configAlbumInfo).Return("", false).Maybe()
 	// NOTE: artist_exact_match / artist_id_overrides / enable_lyrics are
 	// intentionally NOT defaulted here — they are opt-in (manifest default

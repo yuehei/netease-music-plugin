@@ -7,6 +7,7 @@ import (
 
 	"github.com/navidrome/navidrome/plugins/pdk/go/host"
 	"github.com/navidrome/navidrome/plugins/pdk/go/metadata"
+	"github.com/navidrome/navidrome/plugins/pdk/go/types"
 	"github.com/stretchr/testify/mock"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -130,7 +131,15 @@ var _ = Describe("neteaseMusicAgent", func() {
 			setupArtistCache()
 		})
 
+		It("skips artist lookup without a login cookie", func() {
+			host.ConfigMock.On("Get", configMusicU).Return("", false)
+			resp, err := agent.GetSimilarArtists(metadata.SimilarArtistsRequest{Name: "Uncached"})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(resp).To(BeNil())
+		})
+
 		It("returns similar artists limited by the request", func() {
+			host.ConfigMock.On("Get", configMusicU).Return("token", true)
 			cached := []neteaseArtist{{Name: "A", ID: 1}, {Name: "B", ID: 2}, {Name: "C", ID: 3}}
 			host.KVStoreMock.On("Get", "simi:6452").Return(mustMarshal(cached), true, nil)
 
@@ -145,6 +154,7 @@ var _ = Describe("neteaseMusicAgent", func() {
 		})
 
 		It("returns nil when no similar artists available", func() {
+			host.ConfigMock.On("Get", configMusicU).Return("token", true)
 			host.KVStoreMock.On("Get", "simi:6452").Return(mustMarshal([]neteaseArtist{}), true, nil)
 
 			resp, err := agent.GetSimilarArtists(metadata.SimilarArtistsRequest{
@@ -162,8 +172,14 @@ var _ = Describe("neteaseMusicAgent", func() {
 			setupArtistCache()
 		})
 
+		It("caps the top song request at 500 before reading the cache", func() {
+			host.KVStoreMock.On("Get", "topsongs:6452:500").Return(mustMarshal(metadata.TopSongsResponse{}), true, nil)
+			_, err := agent.GetArtistTopSongs(metadata.TopSongsRequest{Name: "Taylor Swift", Count: 1000})
+			Expect(err).NotTo(HaveOccurred())
+		})
+
 		It("returns cached top songs", func() {
-			cached := metadata.TopSongsResponse{Songs: []metadata.SongRef{{Name: "晴天", Artist: "周杰伦"}}}
+			cached := metadata.TopSongsResponse{Songs: []types.SongRef{{Name: "晴天", Artist: "周杰伦"}}}
 			host.KVStoreMock.On("Get", "topsongs:6452:10").Return(mustMarshal(cached), true, nil)
 
 			resp, err := agent.GetArtistTopSongs(metadata.TopSongsRequest{
@@ -200,9 +216,17 @@ var _ = Describe("neteaseMusicAgent", func() {
 	})
 
 	Describe("GetAlbumImages", func() {
+		BeforeEach(mockArtistMatchConfig)
 		var agent neteaseMusicAgent
 
+		It("skips artwork by default", func() {
+			host.ConfigMock.On("Get", configAlbumImages).Return("", false)
+			resp, err := agent.GetAlbumImages(metadata.AlbumRequest{Name: "Fearless", Artist: "Taylor Swift"})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(resp).To(BeNil())
+		})
 		It("returns album artwork in multiple sizes", func() {
+			host.ConfigMock.On("Get", configAlbumImages).Return("true", true)
 			cached := cachedAlbumMatch{AlbumID: 18915, ArtworkURL: "http://p3.music.126.net/a/1.jpg"}
 			host.KVStoreMock.On("Get", "album:taylor swift:fearless").Return(mustMarshal(cached), true, nil)
 
@@ -213,6 +237,7 @@ var _ = Describe("neteaseMusicAgent", func() {
 		})
 
 		It("returns nil when no artwork found", func() {
+			host.ConfigMock.On("Get", configAlbumImages).Return("true", true)
 			host.KVStoreMock.On("Get", "album:taylor swift:unknown").Return(mustMarshal(cachedAlbumMatch{}), true, nil)
 
 			resp, err := agent.GetAlbumImages(metadata.AlbumRequest{Name: "Unknown", Artist: "Taylor Swift"})
@@ -222,6 +247,7 @@ var _ = Describe("neteaseMusicAgent", func() {
 	})
 
 	Describe("GetAlbumInfo", func() {
+		BeforeEach(mockArtistMatchConfig)
 		var agent neteaseMusicAgent
 
 		It("returns cached album info", func() {

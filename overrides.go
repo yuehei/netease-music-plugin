@@ -62,7 +62,7 @@ var overrideNow = time.Now
 type overrideState struct {
 	Path      string           `json:"path"`
 	AbsPath   string           `json:"absPath"`
-	ModTime   int64            `json:"modTime"`   // unix nanos
+	ModTime   int64            `json:"modTime"` // unix nanos
 	Size      int64            `json:"size"`
 	LastCheck int64            `json:"lastCheck"` // unix nanos
 	M         map[string]int64 `json:"m"`
@@ -211,12 +211,12 @@ func (o *artistOverrides) loadFile(rel string) {
 		}
 		data, err := os.ReadFile(abs)
 		if err != nil {
-			pdk.Log(pdk.LogWarn, fmt.Sprintf("failed to read artist overrides file %s: %v", abs, err))
+			pdk.Log(pdk.LogWarn, "failed to read artist overrides file")
 			break
 		}
 		m, err := parseArtistOverrides(data)
 		if err != nil {
-			pdk.Log(pdk.LogWarn, fmt.Sprintf("invalid artist overrides file %s: %v", abs, err))
+			pdk.Log(pdk.LogWarn, "invalid artist overrides file")
 			break
 		}
 		o.absPath = abs
@@ -224,14 +224,14 @@ func (o *artistOverrides) loadFile(rel string) {
 		o.size = fi.Size()
 		o.m = m
 		if hadPrevious {
-			pdk.Log(pdk.LogInfo, fmt.Sprintf("artist overrides changed, reloaded %d entries from %s (previously %d)", len(m), abs, prevLen))
+			pdk.Log(pdk.LogInfo, fmt.Sprintf("artist overrides changed, reloaded %d entries (previously %d)", len(m), prevLen))
 		} else {
-			pdk.Log(pdk.LogInfo, fmt.Sprintf("loaded %d artist ID overrides from %s", len(m), abs))
+			pdk.Log(pdk.LogInfo, fmt.Sprintf("loaded %d artist ID overrides", len(m)))
 		}
 		break
 	}
 	if o.m == nil {
-		pdk.Log(pdk.LogDebug, "artist overrides file not found in the default library: "+rel)
+		pdk.Log(pdk.LogDebug, "artist overrides file not found in the default library")
 	}
 	o.loaded = true
 	o.saveShared()
@@ -249,7 +249,7 @@ func parseArtistOverrides(data []byte) (map[string]int64, error) {
 	for name, v := range raw {
 		id := parseArtistIDValue(v)
 		if id <= 0 {
-			pdk.Log(pdk.LogWarn, fmt.Sprintf("invalid artist ID in override for '%s'", name))
+			pdk.Log(pdk.LogWarn, "invalid artist ID in override")
 			continue
 		}
 		for _, alias := range strings.Split(name, ";") {

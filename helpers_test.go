@@ -1,9 +1,11 @@
 package main
 
 import (
+	"errors"
 	"strings"
 
 	"github.com/navidrome/navidrome/plugins/pdk/go/host"
+	"github.com/navidrome/navidrome/plugins/pdk/go/pdk"
 	"github.com/stretchr/testify/mock"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -22,6 +24,10 @@ var _ = Describe("helpers", func() {
 			Expect(getAPIEndpoints()).To(BeEmpty())
 		})
 
+		It("filters duplicate and malformed base URLs while preserving path prefixes", func() {
+			host.ConfigMock.On("Get", configAPIEndpoints).Return("https://a/api/\nhttps://a/api\nftp://b\nhttps://user:pass@a\nhttps://b?key=bad\nhttps://c#frag\nrelative", true)
+			Expect(getAPIEndpoints()).To(Equal([]string{"https://a/api"}))
+		})
 		It("parses single endpoint", func() {
 			host.ConfigMock.On("Get", configAPIEndpoints).Return("https://a.example.com", true)
 			Expect(getAPIEndpoints()).To(Equal([]string{"https://a.example.com"}))
@@ -83,6 +89,11 @@ var _ = Describe("helpers", func() {
 	})
 
 	Describe("apiGet", func() {
+		BeforeEach(func() {
+			host.CacheMock.On("Has", mock.Anything).Return(false, nil).Maybe()
+			host.CacheMock.On("SetInt", mock.Anything, int64(1), mirrorCooldownSeconds).Return(nil).Maybe()
+			host.CacheMock.On("Remove", mock.Anything).Return(nil).Maybe()
+		})
 		It("returns a clear error when no endpoint is configured", func() {
 			host.ConfigMock.On("Get", configAPIEndpoints).Return("", false)
 
@@ -107,31 +118,38 @@ var _ = Describe("helpers", func() {
 			Expect(out.Value).To(Equal("ok"))
 		})
 
-		It("appends the cookie parameter when MUSIC_U is configured", func() {
+		It("keeps the cookie out of URLs and refuses redirects on authenticated requests", func() {
 			host.ConfigMock.On("Get", configAPIEndpoints).Return("https://api.example.com", true)
-			host.ConfigMock.On("Get", configMusicU).Return("secret-token", true)
 			host.HTTPMock.On("Send", mock.MatchedBy(func(req host.HTTPRequest) bool {
-				return strings.HasPrefix(req.URL, "https://api.example.com/test?a=1&") &&
-					strings.Contains(req.URL, "cookie=MUSIC_U%3Dsecret-token")
+				return req.URL == "https://api.example.com/simi/artist?id=1" && req.Headers["Cookie"] == "MUSIC_U=secret-token" && req.NoFollowRedirects
 			})).Return(&host.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":200}`)}, nil)
-
-			var out struct {
-				Code int `json:"code"`
-			}
-			Expect(apiGet("/test?a=1", &out)).To(Succeed())
+			Expect(apiRequest("/simi/artist?id=1", &struct{}{}, "secret-token")).To(Succeed())
 		})
 
-		It("omits the cookie parameter when MUSIC_U is not configured", func() {
+		It("keeps public requests anonymous even with MUSIC_U configured", func() {
 			host.ConfigMock.On("Get", configAPIEndpoints).Return("https://api.example.com", true)
-			host.ConfigMock.On("Get", configMusicU).Return("", false)
+			host.ConfigMock.On("Get", configMusicU).Return("secret", true)
 			host.HTTPMock.On("Send", mock.MatchedBy(func(req host.HTTPRequest) bool {
-				return req.URL == "https://api.example.com/test"
+				return req.URL == "https://api.example.com/test" && req.Headers["Cookie"] == ""
 			})).Return(&host.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":200}`)}, nil)
 
 			var out struct {
 				Code int `json:"code"`
 			}
 			Expect(apiGet("/test", &out)).To(Succeed())
+		})
+
+		It("keeps private URLs, queries and transport errors out of logs and returned errors", func() {
+			host.ConfigMock.On("Get", configAPIEndpoints).Return("https://private.example.com/private-path", true)
+			host.HTTPMock.On("Send", mock.Anything).Return((*host.HTTPResponse)(nil), errors.New("private-transport-detail"))
+			err := apiRequest("/search?keywords=private-query", &struct{}{}, "private-cookie")
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).NotTo(ContainSubstring("private"))
+			for _, call := range pdk.PDKMock.Calls {
+				if call.Method == "Log" {
+					Expect(call.Arguments.String(1)).NotTo(ContainSubstring("private"))
+				}
+			}
 		})
 
 		It("returns error on non-200 status", func() {
@@ -143,6 +161,18 @@ var _ = Describe("helpers", func() {
 			Expect(apiGet("/test", &out)).To(HaveOccurred())
 		})
 
+		It("discards partially decoded fields before retrying another mirror", func() {
+			host.ConfigMock.On("Get", configAPIEndpoints).Return("https://a\nhttps://b", true)
+			host.HTTPMock.On("Send", mock.Anything).Return(&host.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":200,"value":"stale","id":"bad"}`)}, nil).Once()
+			host.HTTPMock.On("Send", mock.Anything).Return(&host.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":200,"id":2}`)}, nil).Once()
+			var out struct {
+				Value string
+				ID    int
+			}
+			Expect(apiGet("/test", &out)).To(Succeed())
+			Expect(out.Value).To(BeEmpty())
+			Expect(out.ID).To(Equal(2))
+		})
 		It("returns error on invalid JSON", func() {
 			host.ConfigMock.On("Get", configAPIEndpoints).Return("https://api.example.com", true)
 			host.ConfigMock.On("Get", configMusicU).Return("", false)
@@ -246,20 +276,20 @@ var _ = Describe("helpers", func() {
 		})
 	})
 
-	Describe("getCacheTTLSeconds", func() {
+	Describe("metadata cache TTL", func() {
 		It("returns default TTL when config not set", func() {
 			host.ConfigMock.On("GetInt", configCacheTTLDays).Return(int64(0), false)
-			Expect(getCacheTTLSeconds()).To(Equal(int64(7 * 24 * 60 * 60)))
+			Expect(cacheTTLSeconds(configCacheTTLDays)).To(Equal(int64(7 * 24 * 60 * 60)))
 		})
 
 		It("returns default TTL when config is zero", func() {
 			host.ConfigMock.On("GetInt", configCacheTTLDays).Return(int64(0), true)
-			Expect(getCacheTTLSeconds()).To(Equal(int64(7 * 24 * 60 * 60)))
+			Expect(cacheTTLSeconds(configCacheTTLDays)).To(Equal(int64(7 * 24 * 60 * 60)))
 		})
 
 		It("returns configured TTL in seconds", func() {
 			host.ConfigMock.On("GetInt", configCacheTTLDays).Return(int64(14), true)
-			Expect(getCacheTTLSeconds()).To(Equal(int64(14 * 24 * 60 * 60)))
+			Expect(cacheTTLSeconds(configCacheTTLDays)).To(Equal(int64(14 * 24 * 60 * 60)))
 		})
 	})
 
@@ -353,7 +383,7 @@ var _ = Describe("helpers", func() {
 				Body:       []byte("response"),
 			}, nil)
 
-			body, status, err := httpGet("https://example.com/test")
+			body, status, err := httpGet("https://example.com/test", "")
 			Expect(err).ToNot(HaveOccurred())
 			Expect(status).To(Equal(int32(200)))
 			Expect(body).To(Equal([]byte("response")))
