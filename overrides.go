@@ -247,6 +247,9 @@ func parseArtistOverrides(data []byte) (map[string]int64, error) {
 	}
 	m := make(map[string]int64, len(raw))
 	for name, v := range raw {
+		if name == "_comment" {
+			continue
+		}
 		id := parseArtistIDValue(v)
 		if id <= 0 {
 			pdk.Log(pdk.LogWarn, "invalid artist ID in override")

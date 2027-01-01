@@ -19,7 +19,7 @@ import (
 func setupArtistCache() {
 	mockArtistMatchConfig()
 	host.KVStoreMock.On("Get", "artist:taylor swift").Return(
-		mustMarshal(cachedArtistID{ArtistID: testArtistID}), true, nil,
+		mustMarshal(cachedArtistID{Mode: "smart", Version: artistMatchVersion, ArtistID: testArtistID}), true, nil,
 	)
 	host.ConfigMock.On("GetInt", configCacheTTLDays).Return(int64(7), true)
 }
@@ -61,7 +61,7 @@ var _ = Describe("neteaseMusicAgent", func() {
 
 		It("returns nil when artist is not found", func() {
 			host.KVStoreMock.On("Get", "artist:nobody").Return(
-				mustMarshal(cachedArtistID{ArtistID: 0}), true, nil)
+				mustMarshal(cachedArtistID{Mode: "smart", Version: artistMatchVersion}), true, nil)
 			resp, err := agent.GetArtistURL(metadata.ArtistRequest{Name: "Nobody"})
 			Expect(err).ToNot(HaveOccurred())
 			Expect(resp).To(BeNil())
@@ -228,7 +228,7 @@ var _ = Describe("neteaseMusicAgent", func() {
 		It("returns album artwork in multiple sizes", func() {
 			host.ConfigMock.On("Get", configAlbumImages).Return("true", true)
 			cached := cachedAlbumMatch{AlbumID: 18915, ArtworkURL: "http://p3.music.126.net/a/1.jpg"}
-			host.KVStoreMock.On("Get", "album:taylor swift:fearless").Return(mustMarshal(cached), true, nil)
+			host.KVStoreMock.On("Get", "album_smart:taylor swift:fearless").Return(mustMarshal(cached), true, nil)
 
 			resp, err := agent.GetAlbumImages(metadata.AlbumRequest{Name: "Fearless", Artist: "Taylor Swift"})
 			Expect(err).ToNot(HaveOccurred())
@@ -238,7 +238,7 @@ var _ = Describe("neteaseMusicAgent", func() {
 
 		It("returns nil when no artwork found", func() {
 			host.ConfigMock.On("Get", configAlbumImages).Return("true", true)
-			host.KVStoreMock.On("Get", "album:taylor swift:unknown").Return(mustMarshal(cachedAlbumMatch{}), true, nil)
+			host.KVStoreMock.On("Get", "album_smart:taylor swift:unknown").Return(mustMarshal(cachedAlbumMatch{}), true, nil)
 
 			resp, err := agent.GetAlbumImages(metadata.AlbumRequest{Name: "Unknown", Artist: "Taylor Swift"})
 			Expect(err).ToNot(HaveOccurred())
@@ -252,7 +252,7 @@ var _ = Describe("neteaseMusicAgent", func() {
 
 		It("returns cached album info", func() {
 			cached := cachedAlbumInfo{URL: "https://music.163.com/#/album?id=18915", Description: "desc"}
-			host.KVStoreMock.On("Get", "album_info:taylor swift:fearless").Return(mustMarshal(cached), true, nil)
+			host.KVStoreMock.On("Get", "album_info_smart:taylor swift:fearless").Return(mustMarshal(cached), true, nil)
 
 			resp, err := agent.GetAlbumInfo(metadata.AlbumRequest{Name: "Fearless", Artist: "Taylor Swift"})
 			Expect(err).ToNot(HaveOccurred())
@@ -261,7 +261,7 @@ var _ = Describe("neteaseMusicAgent", func() {
 		})
 
 		It("returns nil for cached empty info", func() {
-			host.KVStoreMock.On("Get", "album_info:taylor swift:unknown").Return(mustMarshal(cachedAlbumInfo{}), true, nil)
+			host.KVStoreMock.On("Get", "album_info_smart:taylor swift:unknown").Return(mustMarshal(cachedAlbumInfo{}), true, nil)
 
 			resp, err := agent.GetAlbumInfo(metadata.AlbumRequest{Name: "Unknown", Artist: "Taylor Swift"})
 			Expect(err).ToNot(HaveOccurred())
@@ -269,9 +269,9 @@ var _ = Describe("neteaseMusicAgent", func() {
 		})
 
 		It("resolves the match, fetches the description and caches the info", func() {
-			host.KVStoreMock.On("Get", "album_info:taylor swift:fearless").Return([]byte(nil), false, nil)
+			host.KVStoreMock.On("Get", "album_info_smart:taylor swift:fearless").Return([]byte(nil), false, nil)
 			match := cachedAlbumMatch{AlbumID: 18915, ArtworkURL: "https://img/a.jpg"}
-			host.KVStoreMock.On("Get", "album:taylor swift:fearless").Return(mustMarshal(match), true, nil)
+			host.KVStoreMock.On("Get", "album_smart:taylor swift:fearless").Return(mustMarshal(match), true, nil)
 			mockAPIConfig()
 			host.ConfigMock.On("GetInt", configCacheTTLDays).Return(int64(7), true)
 
@@ -281,7 +281,7 @@ var _ = Describe("neteaseMusicAgent", func() {
 			albumResp.Album.Description = "editorial notes"
 			mockHTTPJSON("/album?id=18915", albumResp)
 
-			host.KVStoreMock.On("SetWithTTL", "album_info:taylor swift:fearless", mock.Anything, mock.Anything).Return(nil)
+			host.KVStoreMock.On("SetWithTTL", "album_info_smart:taylor swift:fearless", mock.Anything, mock.Anything).Return(nil)
 
 			resp, err := agent.GetAlbumInfo(metadata.AlbumRequest{Name: "Fearless", Artist: "Taylor Swift"})
 			Expect(err).ToNot(HaveOccurred())
@@ -290,9 +290,9 @@ var _ = Describe("neteaseMusicAgent", func() {
 		})
 
 		It("returns the URL without caching when the description fetch fails", func() {
-			host.KVStoreMock.On("Get", "album_info:taylor swift:fearless").Return([]byte(nil), false, nil)
+			host.KVStoreMock.On("Get", "album_info_smart:taylor swift:fearless").Return([]byte(nil), false, nil)
 			match := cachedAlbumMatch{AlbumID: 18915}
-			host.KVStoreMock.On("Get", "album:taylor swift:fearless").Return(mustMarshal(match), true, nil)
+			host.KVStoreMock.On("Get", "album_smart:taylor swift:fearless").Return(mustMarshal(match), true, nil)
 			mockAPIConfig()
 
 			host.HTTPMock.On("Send", mock.Anything).Return(&host.HTTPResponse{StatusCode: 500, Body: []byte("err")}, nil)

@@ -26,14 +26,9 @@ func mockAPIConfig() {
 	host.ConfigMock.On("Get", configMusicU).Return("", false)
 }
 
-// mockArtistMatchConfig registers neutral defaults for artist_exact_match
-// (off) and artist_id_overrides (unset). Needed by any spec whose code path
-// reaches resolveArtistID without going through mockAPIConfig. Also covers
-// the host-Cache calls these paths perform (override state + inflight
-// markers). Specs needing specific inflight behavior must register their own
-// expectations BEFORE calling this — testify matches the FIRST registered
-// expectation for a key.
+// Register per-test overrides before these smart-mode defaults.
 func mockArtistMatchConfig() {
+	host.ConfigMock.On("Get", configArtistMatchMode).Return("", false).Maybe()
 	host.ConfigMock.On("Get", configArtistExactMatch).Return("", false).Maybe()
 	host.ConfigMock.On("Get", configArtistIDOverride).Return("", false).Maybe()
 	host.CacheMock.On("GetBytes", overrideStateKey).Return([]byte(nil), false, nil).Maybe()
@@ -53,23 +48,24 @@ var _ = Describe("artist", func() {
 				{Name: "Taylor", ID: 1},
 				{Name: "Taylor Swift", ID: 2},
 			}
-			match := findBestArtistMatch("taylor swift", results)
+			match, _ := findBestArtistMatch("taylor swift", results, "smart")
 			Expect(match).ToNot(BeNil())
 			Expect(match.ID).To(Equal(int64(2)))
 		})
 
-		It("falls back to first result when no exact match", func() {
+		It("falls back to the first result only in fuzzy mode", func() {
 			results := []neteaseArtist{
 				{Name: "Some Artist", ID: 1},
 				{Name: "Other Artist", ID: 2},
 			}
-			match := findBestArtistMatch("query", results)
+			match, _ := findBestArtistMatch("query", results, "fuzzy")
 			Expect(match).ToNot(BeNil())
 			Expect(match.ID).To(Equal(int64(1)))
 		})
 
 		It("returns nil for empty results", func() {
-			Expect(findBestArtistMatch("anything", nil)).To(BeNil())
+			match, _ := findBestArtistMatch("anything", nil, "smart")
+			Expect(match).To(BeNil())
 		})
 	})
 
@@ -107,6 +103,13 @@ var _ = Describe("artist", func() {
 			m, err := parseArtistOverrides([]byte(`{"周杰伦": "abc", "林俊杰": 0, ";;": 5, "五月天": 11065}`))
 			Expect(err).ToNot(HaveOccurred())
 			Expect(m).To(Equal(map[string]int64{"五月天": 11065}))
+		})
+
+		It("reserves _comment without hiding malformed IDs", func() {
+			m, err := parseArtistOverrides([]byte(`{"_comment": "notes", "a": 2}`))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(m).To(Equal(map[string]int64{"a": 2}))
+			pdk.PDKMock.AssertNotCalled(GinkgoT(), "Log", pdk.LogWarn, "invalid artist ID in override")
 		})
 
 		It("rejects malformed JSON", func() {
@@ -218,7 +221,10 @@ var _ = Describe("artist", func() {
 	})
 
 	Describe("resolveArtistID with overrides", func() {
-		BeforeEach(func() { host.ConfigMock.On("Get", configArtistExactMatch).Return("", false) })
+		BeforeEach(func() {
+			host.ConfigMock.On("Get", configArtistMatchMode).Return("", false).Maybe()
+			host.ConfigMock.On("Get", configArtistExactMatch).Return("", false)
+		})
 		It("keys album artwork and descriptions by the manual artist ID", func() {
 			setupOverridesFile(`{"周杰伦":6452}`)
 			Expect(albumCacheKey("album", "周杰伦", "范特西")).To(Equal("album_manual:6452:范特西"))
@@ -231,7 +237,7 @@ var _ = Describe("artist", func() {
 			resp := neteaseArtistSearchResponse{Code: 200}
 			resp.Result.Artists = []neteaseArtist{{Name: "A", ID: 2}}
 			mockHTTPJSON("/search?", resp)
-			host.KVStoreMock.On("Set", "artist:a", mustMarshal(cachedArtistID{ArtistID: 2})).Return(nil)
+			host.KVStoreMock.On("Set", "artist:a", mustMarshal(cachedArtistID{Mode: "smart", Version: artistMatchVersion, Method: "exact", MatchedName: "A", ArtistID: 2})).Return(nil)
 			id, err := resolveArtistID("A")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(id).To(Equal(int64(2)))
@@ -297,7 +303,7 @@ var _ = Describe("artist", func() {
 
 			// Fuzzy fallback must not persist a wrong ID: negative cache only.
 			host.KVStoreMock.On("SetWithTTL", "artist:taylor swift",
-				mustMarshal(cachedArtistID{ExactOnly: true}), int64(negativeCacheTTLSeconds)).Return(nil)
+				mustMarshal(cachedArtistID{Mode: "exact", Version: artistMatchVersion}), int64(negativeCacheTTLSeconds)).Return(nil)
 
 			id, err := resolveArtistID("Taylor Swift")
 			Expect(err).ToNot(HaveOccurred())
@@ -313,7 +319,7 @@ var _ = Describe("artist", func() {
 			searchResp.Result.Artists = []neteaseArtist{{Name: "Taylor", ID: 1}, {Name: "Taylor Swift", ID: testArtistID}}
 			mockHTTPJSON("/search?keywords=", searchResp)
 
-			host.KVStoreMock.On("Set", "artist:taylor swift", mustMarshal(cachedArtistID{ExactOnly: true, ArtistID: testArtistID})).Return(nil)
+			host.KVStoreMock.On("Set", "artist:taylor swift", mustMarshal(cachedArtistID{Mode: "exact", Version: artistMatchVersion, Method: "exact", MatchedName: "Taylor Swift", ArtistID: testArtistID})).Return(nil)
 
 			id, err := resolveArtistID("Taylor Swift")
 			Expect(err).ToNot(HaveOccurred())
@@ -324,7 +330,7 @@ var _ = Describe("artist", func() {
 	Describe("resolveArtistID", func() {
 		It("returns cached artist ID", func() {
 			mockArtistMatchConfig()
-			data := mustMarshal(cachedArtistID{ArtistID: testArtistID})
+			data := mustMarshal(cachedArtistID{Mode: "smart", Version: artistMatchVersion, Method: "exact", MatchedName: "周杰伦", ArtistID: testArtistID})
 			host.KVStoreMock.On("Get", "artist:周杰伦").Return(data, true, nil)
 
 			id, err := resolveArtistID("周杰伦")
@@ -334,7 +340,7 @@ var _ = Describe("artist", func() {
 
 		It("returns 0 on negative cache hit", func() {
 			mockArtistMatchConfig()
-			data := mustMarshal(cachedArtistID{ArtistID: 0})
+			data := mustMarshal(cachedArtistID{Mode: "smart", Version: artistMatchVersion})
 			host.KVStoreMock.On("Get", "artist:nobody").Return(data, true, nil)
 
 			id, err := resolveArtistID("Nobody")
@@ -350,7 +356,7 @@ var _ = Describe("artist", func() {
 			searchResp.Result.Artists = []neteaseArtist{{Name: "周杰伦", ID: testArtistID}}
 			mockHTTPJSON("/search?keywords=", searchResp)
 
-			cachedData := mustMarshal(cachedArtistID{ArtistID: testArtistID})
+			cachedData := mustMarshal(cachedArtistID{Mode: "smart", Version: artistMatchVersion, Method: "exact", MatchedName: "周杰伦", ArtistID: testArtistID})
 			host.KVStoreMock.On("Set", "artist:周杰伦", cachedData).Return(nil)
 
 			id, err := resolveArtistID("周杰伦")
@@ -365,7 +371,7 @@ var _ = Describe("artist", func() {
 			mockHTTPJSON("/search?keywords=", neteaseArtistSearchResponse{Code: 200})
 
 			host.KVStoreMock.On("SetWithTTL", "artist:nobody",
-				mustMarshal(cachedArtistID{ArtistID: 0}), int64(negativeCacheTTLSeconds)).Return(nil)
+				mustMarshal(cachedArtistID{Mode: "smart", Version: artistMatchVersion}), int64(negativeCacheTTLSeconds)).Return(nil)
 
 			id, err := resolveArtistID("Nobody")
 			Expect(err).ToNot(HaveOccurred())
@@ -416,7 +422,7 @@ var _ = Describe("artist", func() {
 			page := cachedArtistPage{Biography: "bio", ImageURL: "https://img/1.jpg"}
 			host.KVStoreMock.On("Get", "page:6452").Return(mustMarshal(page), true, nil)
 
-			result, err := fetchArtistPage(testArtistID)
+			result, err := fetchArtistPage(testArtistID, true)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(result.Biography).To(Equal("bio"))
 			Expect(result.ImageURL).To(Equal("https://img/1.jpg"))
@@ -438,7 +444,7 @@ var _ = Describe("artist", func() {
 
 			host.KVStoreMock.On("SetWithTTL", "page:6452", mock.Anything, mock.Anything).Return(nil)
 
-			result, err := fetchArtistPage(testArtistID)
+			result, err := fetchArtistPage(testArtistID, true)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(result.ImageURL).To(Equal("http://p4.music.126.net/avatar.jpg"))
 			Expect(result.Biography).To(Equal("台湾 歌手\n演员"))
@@ -456,7 +462,7 @@ var _ = Describe("artist", func() {
 
 			host.KVStoreMock.On("SetWithTTL", "page:6452", mock.Anything, mock.Anything).Return(nil)
 
-			result, err := fetchArtistPage(testArtistID)
+			result, err := fetchArtistPage(testArtistID, true)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(result.ImageURL).To(Equal("http://p4.music.126.net/cover.jpg"))
 		})
@@ -467,7 +473,7 @@ var _ = Describe("artist", func() {
 
 			mockHTTPJSON("/artist/detail?id=6452", neteaseArtistDetailResponse{Code: 404})
 
-			result, err := fetchArtistPage(testArtistID)
+			result, err := fetchArtistPage(testArtistID, true)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(result).To(BeNil())
 		})

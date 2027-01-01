@@ -105,17 +105,23 @@ func readCachedAlbumMatch(cacheKey string) (*cachedAlbumMatch, bool) {
 	return nil, false
 }
 
-// Both album caches can satisfy requests without resolving the artist.
-func albumCacheKey(kind, artist, album string) string {
+// A fuzzy fallback may expire before album data. Scope both album caches
+// to the current artist ID so a corrected match cannot reuse a stale album.
+func albumCacheKey(kind, artist, album string) (string, error) {
 	if getArtistOverridesPath() != "" {
 		if id, ok := artistOverrideCache.get(normalizeName(artist)); ok {
-			return fmt.Sprintf("%s_manual:%d:%s", kind, id, normalizeName(album))
+			return fmt.Sprintf("%s_manual:%d:%s", kind, id, normalizeName(album)), nil
 		}
 	}
-	if isOptInEnabled(configArtistExactMatch) {
-		kind += "_exact"
+	mode := artistMatchMode()
+	if mode == "fuzzy" {
+		id, err := resolveArtistID(artist)
+		if err != nil || id == 0 {
+			return "", err
+		}
+		return fmt.Sprintf("%s_fuzzy:%d:%s", kind, id, normalizeName(album)), nil
 	}
-	return kind + ":" + normalizeName(artist) + ":" + normalizeName(album)
+	return kind + "_" + mode + ":" + normalizeName(artist) + ":" + normalizeName(album), nil
 }
 
 func resolveAlbumMatch(albumName, artistName string) (*cachedAlbumMatch, error) {
@@ -129,7 +135,10 @@ func resolveAlbumMatch(albumName, artistName string) (*cachedAlbumMatch, error) 
 	}
 
 	// Check cache
-	cacheKey := albumCacheKey("album", normalizedArtist, normalizedAlbum)
+	cacheKey, err := albumCacheKey("album", artistName, albumName)
+	if err != nil || cacheKey == "" {
+		return nil, err
+	}
 	if match, ok := readCachedAlbumMatch(cacheKey); ok {
 		return match, nil
 	}

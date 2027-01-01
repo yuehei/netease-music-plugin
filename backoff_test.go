@@ -24,8 +24,8 @@ var _ = Describe("metadata backoff", func() {
 	})
 	It("propagates throttling through album details instead of caching a partial response", func() {
 		mockAPIConfig()
-		host.KVStoreMock.On("Get", "album_info:a:b").Return([]byte(nil), false, nil)
-		host.KVStoreMock.On("Get", "album:a:b").Return(mustMarshal(cachedAlbumMatch{AlbumID: 42}), true, nil)
+		host.KVStoreMock.On("Get", "album_info_smart:a:b").Return([]byte(nil), false, nil)
+		host.KVStoreMock.On("Get", "album_smart:a:b").Return(mustMarshal(cachedAlbumMatch{AlbumID: 42}), true, nil)
 		host.HTTPMock.On("Send", mock.Anything).Return(limited("20"), nil).Once()
 		resp, err := (&neteaseMusicAgent{}).GetAlbumInfo(metadata.AlbumRequest{Artist: "A", Name: "B"})
 		Expect(resp).To(BeNil())

@@ -48,6 +48,7 @@ const (
 	configSongOverrides      = "song_id_overrides"
 	configLyricsExactMatch   = "lyrics_exact_match"
 	configLyricsDisplayMode  = "lyrics_display_mode"
+	configArtistMatchMode    = "artist_match_mode"
 	configArtistExactMatch   = "artist_exact_match"
 	configArtistIDOverride   = "artist_id_overrides"
 	configArtistURL          = "enable_artist_url"
@@ -119,7 +120,7 @@ func (a *neteaseMusicAgent) GetArtistBiography(input metadata.ArtistRequest) (*m
 		return nil, nil
 	}
 
-	page, err := fetchArtistPage(artistID)
+	page, err := fetchArtistPage(artistID, false)
 	if err != nil {
 		return nil, err
 	}
@@ -144,7 +145,7 @@ func (a *neteaseMusicAgent) GetArtistImages(input metadata.ArtistRequest) (*meta
 		return nil, nil
 	}
 
-	page, err := fetchArtistPage(artistID)
+	page, err := fetchArtistPage(artistID, true)
 	if err != nil {
 		return nil, err
 	}
@@ -272,7 +273,10 @@ func (a *neteaseMusicAgent) GetAlbumInfo(input metadata.AlbumRequest) (*metadata
 		return nil, nil
 	}
 
-	cacheKey := albumCacheKey("album_info", input.Artist, input.Name)
+	cacheKey, err := albumCacheKey("album_info", input.Artist, input.Name)
+	if err != nil || cacheKey == "" {
+		return nil, err
+	}
 	var cachedInfo cachedAlbumInfo
 	if kvGet(cacheKey, &cachedInfo) {
 		if cachedInfo.URL == "" {

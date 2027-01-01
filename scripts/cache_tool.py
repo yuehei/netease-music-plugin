@@ -21,6 +21,7 @@ def inspect_value(raw):
         return "未知格式"
     fields = {k: item[k] for k in (
         "songId", "artistId", "albumId", "manual", "exactOnly", "matchedTitle",
+        "mode", "version", "matchedName", "method",
         "matchedArtist", "matchedAlbum", "durationMs", "path", "url"
     ) if k in item}
     for k in ("text", "translated", "romanized", "artworkUrl", "imageURL"):

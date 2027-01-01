@@ -3,11 +3,11 @@
 """从插件缓存导出艺术家头像，写入自定义头像目录。
 
 从 Navidrome 插件 KVStore（SQLite：<DataFolder>/plugins/<插件名>/kvstore.db）
-中读取所有 artist:<艺术家名> 的 ID 映射（{"artistId": N}，0 为负缓存），
+中读取未过期的 artist:<艺术家名> 的 ID 映射（{"artistId": N}，0 为负缓存），
 逐个请求远程 netease_cloud_music_api 的 /artist/detail 接口；
 仅当接口返回的艺术家名称与缓存键中的名称完全匹配（忽略大小写与首尾
 空白，与插件 normalizeName 规则一致）时，下载其头像（avatar 优先，
-缺失时回退 cover）写入指定目录，文件名为艺术家名称，扩展名取自
+缺失或为默认图时回退 cover）写入指定目录，文件名为艺术家名称，扩展名取自
 响应 Content-Type。
 
 用法：
@@ -23,8 +23,8 @@
   - 默认跳过目录中已存在的同名头像（.jpg/.jpeg/.png/.webp/.gif），
     --force 强制重新下载覆盖。
   - --prune-invalid 清理无效映射：当缓存的艺术家名称与接口返回的名称
-    不一致时，从 KVStore 中删除该 artist:<名称> 条目（下次扫描时插件
-    会重新解析）。会写入数据库，建议在 Navidrome 停止或空闲时使用；
+    不一致时，保留手动映射、别名和规范化命中，其余从 KVStore 中删除。
+    下次查询时插件会重新解析。此选项会写入数据库，建议停止 Navidrome 后使用；
     只读导出（不带本参数）在 Navidrome 运行期间也是安全的。
   - KVStore 使用 SQLite WAL 模式，Navidrome 运行期间也可安全只读导出。
 """
@@ -64,7 +64,7 @@ def parse_args():
                         help="覆盖目录中已存在的同名头像文件")
     parser.add_argument("--prune-invalid", action="store_true",
                         help="清理无效映射：缓存名称与接口返回名称不一致时，"
-                             "从 KVStore 删除该 artist:* 条目（会写入数据库）")
+                             "删除非手动、非别名及非规范化匹配条目（会写入数据库）")
     return parser.parse_args()
 
 
@@ -84,14 +84,15 @@ def sanitize_filename(name: str) -> str:
 
 
 def load_artist_mappings(db_path: Path):
-    """读取 kvstore.db 中所有 artist:<名称> 条目，返回 [(名称, artistId)]。
+    """读取 kvstore.db 中所有 artist:<名称> 条目，返回 [(名称, artistId, 是否保护映射)]。
 
     负缓存（artistId == 0，表示"确认不存在"）被剔除。
     """
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
     try:
         rows = conn.execute(
-            "SELECT key, value FROM kvstore WHERE key LIKE 'artist:%'"
+            "SELECT key, value FROM kvstore WHERE key LIKE 'artist:%' "
+            "AND (expires_at IS NULL OR julianday(expires_at) > julianday('now'))"
         ).fetchall()
     finally:
         conn.close()
@@ -107,7 +108,8 @@ def load_artist_mappings(db_path: Path):
             continue
         if artist_id <= 0:
             continue  # 负缓存：插件已确认网易云无此艺术家
-        mappings.append((name, artist_id))
+        protected = bool(entry.get("manual")) or entry.get("method") in ("alias", "normalized")
+        mappings.append((name, artist_id, protected))
     return mappings
 
 
@@ -134,6 +136,21 @@ def fetch_artist_detail(api_base: str, artist_id: int):
         return None
     artist = (body.get("data") or {}).get("artist")
     return artist if isinstance(artist, dict) else None
+
+
+def artist_image_url(artist: dict):
+    """与插件一致，过滤网易云默认图并尝试备用封面。"""
+    for key in ("avatar", "cover"):
+        raw = artist.get(key)
+        if not isinstance(raw, str) or not valid_http_url(raw.strip()):
+            continue
+        url = raw.strip()
+        parts = urlsplit(url)
+        netease = parts.hostname == "music.126.net" or parts.hostname.endswith(".music.126.net")
+        if netease and parts.path.endswith("/18686200114669622.jpg"):
+            continue
+        return url
+    return None
 
 
 def download_image(url: str):
@@ -203,7 +220,7 @@ def main():
 
     stats = {"written": 0, "skipped_existing": 0, "skipped_mismatch": 0,
              "pruned": 0, "failed": 0}
-    for name, artist_id in mappings:
+    for name, artist_id, protected in mappings:
         artist = fetch_artist_detail(api_base, artist_id)
         if artist is None:
             stats["failed"] += 1
@@ -215,7 +232,7 @@ def main():
             print(f"  跳过 ID {artist_id}：接口名称 '{api_name}' 与缓存名称 '{name}' 不完全匹配",
                   file=sys.stderr)
             stats["skipped_mismatch"] += 1
-            if args.prune_invalid:
+            if args.prune_invalid and not protected:
                 # 无效映射：删除后下次扫描插件会重新解析该艺术家
                 if prune_invalid_mapping(db_path, name):
                     print(f"  已清理无效映射 artist:{name}（ID {artist_id}）")
@@ -224,10 +241,10 @@ def main():
                     stats["failed"] += 1
             continue
 
-        # 头像优先 avatar，缺失时回退 cover（与插件 fetchArtistPage 一致）
-        image_url = artist.get("avatar") or artist.get("cover")
+        # 头像优先 avatar，缺失或为默认图时回退 cover（与插件 fetchArtistPage 一致）
+        image_url = artist_image_url(artist)
         if not image_url:
-            print(f"  跳过 '{api_name}'（ID {artist_id}）：接口未返回头像", file=sys.stderr)
+            print(f"  跳过 '{api_name}'（ID {artist_id}）：接口未返回有效头像", file=sys.stderr)
             stats["failed"] += 1
             continue
 

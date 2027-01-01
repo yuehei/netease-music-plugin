@@ -1,5 +1,4 @@
 {
-  "$schema": "https://raw.githubusercontent.com/navidrome/navidrome/v0.66.0/plugins/manifest-schema.json",
   "name": "网易云音乐元数据代理",
   "author": "yuehei",
   "version": "1.2.0",
@@ -30,9 +29,20 @@
         },
         "artist_exact_match": {
           "type": "boolean",
-          "title": "艺术家全字匹配",
-          "description": "忽略大小写。没有同名艺术家时交给下一个来源，手动映射优先。",
+          "title": "沿用旧版全字匹配",
+          "description": "关闭后可选择新的匹配模式。",
           "default": false
+        },
+        "artist_match_mode": {
+          "type": "string",
+          "title": "艺术家匹配模式",
+          "description": "手动映射优先。智能模式保留完整署名，无法确认时交给下一来源。宽松模式可能误认同名或相似名称。",
+          "default": "smart",
+          "oneOf": [
+            { "const": "smart", "title": "智能（名称、别名和译名）" },
+            { "const": "exact", "title": "严格（仅同名）" },
+            { "const": "fuzzy", "title": "宽松（允许回退到首条结果）" }
+          ]
         },
         "artist_id_overrides": {
           "type": "string",
@@ -215,6 +225,26 @@
         {
           "type": "Control",
           "scope": "#/properties/artist_exact_match",
+          "rule": {
+            "effect": "SHOW",
+            "condition": {
+              "scope": "#/properties/artist_exact_match",
+              "schema": { "const": true },
+              "failWhenUndefined": true
+            }
+          }
+        },
+        {
+          "type": "Control",
+          "scope": "#/properties/artist_match_mode",
+          "rule": {
+            "effect": "HIDE",
+            "condition": {
+              "scope": "#/properties/artist_exact_match",
+              "schema": { "const": true },
+              "failWhenUndefined": true
+            }
+          },
           "options": {
             "showUnfocusedDescription": true
           }

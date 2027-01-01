@@ -104,7 +104,7 @@ var _ = Describe("album", func() {
 		BeforeEach(mockArtistMatchConfig)
 		It("returns cached match", func() {
 			cached := cachedAlbumMatch{AlbumID: 18915, ArtworkURL: "https://img/album.jpg"}
-			host.KVStoreMock.On("Get", "album:周杰伦:范特西").Return(mustMarshal(cached), true, nil)
+			host.KVStoreMock.On("Get", "album_smart:周杰伦:范特西").Return(mustMarshal(cached), true, nil)
 
 			match, err := resolveAlbumMatch("范特西", "周杰伦")
 			Expect(err).ToNot(HaveOccurred())
@@ -113,7 +113,7 @@ var _ = Describe("album", func() {
 		})
 
 		It("returns nil on negative cache hit", func() {
-			host.KVStoreMock.On("Get", "album:周杰伦:不存在").Return(mustMarshal(cachedAlbumMatch{}), true, nil)
+			host.KVStoreMock.On("Get", "album_smart:周杰伦:不存在").Return(mustMarshal(cachedAlbumMatch{}), true, nil)
 
 			match, err := resolveAlbumMatch("不存在", "周杰伦")
 			Expect(err).ToNot(HaveOccurred())
@@ -122,8 +122,8 @@ var _ = Describe("album", func() {
 
 		It("returns nil when the artist is not found", func() {
 			mockArtistMatchConfig()
-			host.KVStoreMock.On("Get", "album:nobody:范特西").Return([]byte(nil), false, nil)
-			host.KVStoreMock.On("Get", "artist:nobody").Return(mustMarshal(cachedArtistID{ArtistID: 0}), true, nil)
+			host.KVStoreMock.On("Get", "album_smart:nobody:范特西").Return([]byte(nil), false, nil)
+			host.KVStoreMock.On("Get", "artist:nobody").Return(mustMarshal(cachedArtistID{Mode: "smart", Version: artistMatchVersion}), true, nil)
 
 			match, err := resolveAlbumMatch("范特西", "Nobody")
 			Expect(err).ToNot(HaveOccurred())
@@ -131,8 +131,8 @@ var _ = Describe("album", func() {
 		})
 
 		It("looks up artist albums and caches the match", func() {
-			host.KVStoreMock.On("Get", "album:周杰伦:范特西").Return([]byte(nil), false, nil)
-			host.KVStoreMock.On("Get", "artist:周杰伦").Return(mustMarshal(cachedArtistID{ArtistID: testArtistID}), true, nil)
+			host.KVStoreMock.On("Get", "album_smart:周杰伦:范特西").Return([]byte(nil), false, nil)
+			host.KVStoreMock.On("Get", "artist:周杰伦").Return(mustMarshal(cachedArtistID{Mode: "smart", Version: artistMatchVersion, ArtistID: testArtistID}), true, nil)
 			mockAPIConfig()
 			host.ConfigMock.On("GetInt", configCacheTTLDays).Return(int64(7), true)
 
@@ -145,7 +145,7 @@ var _ = Describe("album", func() {
 			}
 			mockHTTPJSON("/artist/album?id=6452", albumsResp)
 
-			host.KVStoreMock.On("SetWithTTL", "album:周杰伦:范特西", mock.Anything, mock.Anything).Return(nil)
+			host.KVStoreMock.On("SetWithTTL", "album_smart:周杰伦:范特西", mock.Anything, mock.Anything).Return(nil)
 
 			match, err := resolveAlbumMatch("范特西", "周杰伦")
 			Expect(err).ToNot(HaveOccurred())
@@ -154,8 +154,8 @@ var _ = Describe("album", func() {
 		})
 
 		It("caches a negative result when no album matches", func() {
-			host.KVStoreMock.On("Get", "album:周杰伦:不存在").Return([]byte(nil), false, nil)
-			host.KVStoreMock.On("Get", "artist:周杰伦").Return(mustMarshal(cachedArtistID{ArtistID: testArtistID}), true, nil)
+			host.KVStoreMock.On("Get", "album_smart:周杰伦:不存在").Return([]byte(nil), false, nil)
+			host.KVStoreMock.On("Get", "artist:周杰伦").Return(mustMarshal(cachedArtistID{Mode: "smart", Version: artistMatchVersion, ArtistID: testArtistID}), true, nil)
 			mockAPIConfig()
 
 			albumsResp := neteaseArtistAlbumsResponse{
@@ -164,7 +164,7 @@ var _ = Describe("album", func() {
 			}
 			mockHTTPJSON("/artist/album?id=6452", albumsResp)
 
-			host.KVStoreMock.On("SetWithTTL", "album:周杰伦:不存在",
+			host.KVStoreMock.On("SetWithTTL", "album_smart:周杰伦:不存在",
 				mustMarshal(cachedAlbumMatch{}), int64(negativeCacheTTLSeconds)).Return(nil)
 
 			match, err := resolveAlbumMatch("不存在", "周杰伦")
@@ -174,8 +174,8 @@ var _ = Describe("album", func() {
 
 		It("refreshes legacy cache entries that lack the album ID", func() {
 			legacy := cachedAlbumMatch{ArtworkURL: "https://img/old.jpg"}
-			host.KVStoreMock.On("Get", "album:周杰伦:范特西").Return(mustMarshal(legacy), true, nil)
-			host.KVStoreMock.On("Get", "artist:周杰伦").Return(mustMarshal(cachedArtistID{ArtistID: testArtistID}), true, nil)
+			host.KVStoreMock.On("Get", "album_smart:周杰伦:范特西").Return(mustMarshal(legacy), true, nil)
+			host.KVStoreMock.On("Get", "artist:周杰伦").Return(mustMarshal(cachedArtistID{Mode: "smart", Version: artistMatchVersion, ArtistID: testArtistID}), true, nil)
 			mockAPIConfig()
 			host.ConfigMock.On("GetInt", configCacheTTLDays).Return(int64(7), true)
 
@@ -185,7 +185,7 @@ var _ = Describe("album", func() {
 			}
 			mockHTTPJSON("/artist/album?id=6452", albumsResp)
 
-			host.KVStoreMock.On("SetWithTTL", "album:周杰伦:范特西", mock.Anything, mock.Anything).Return(nil)
+			host.KVStoreMock.On("SetWithTTL", "album_smart:周杰伦:范特西", mock.Anything, mock.Anything).Return(nil)
 
 			match, err := resolveAlbumMatch("范特西", "周杰伦")
 			Expect(err).ToNot(HaveOccurred())
