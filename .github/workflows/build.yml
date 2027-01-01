@@ -21,12 +21,6 @@ jobs:
               with:
                   go-version-file: go.mod
 
-            - name: Install TinyGo
-              run: |
-                  wget https://github.com/tinygo-org/tinygo/releases/download/v0.40.1/tinygo_0.40.1_amd64.deb
-                  sudo dpkg -i tinygo_0.40.1_amd64.deb
-                  sudo apt install -y binaryen
-
             - name: Run tests
               run: make test
 

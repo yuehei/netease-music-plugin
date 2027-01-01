@@ -325,11 +325,11 @@ python3 scripts/export_lyrics.py \
 
 ### 准备工作
 
-推荐安装 [TinyGo](https://tinygo.org/getting-started/install/)，生成的模块更小。也可以使用标准 Go 1.25 或更高版本。自动构建需要 `make`，打包需要 `zip`。运行单元测试需要 Go 和 Python 3，端到端测试还需要 Docker。
+请使用标准 Go 1.25 或更高版本。自动构建需要 `make`，打包需要 `zip`。运行单元测试需要 Go 和 Python 3，端到端测试还需要 Docker。
 
 ### 快速构建
 
-在项目根目录运行以下命令。构建时优先使用 TinyGo，未安装时自动使用标准 Go。
+在项目根目录运行以下命令。
 
 ```sh
 # 运行 Go 测试并检测数据竞争，同时运行 Python 脚本测试
@@ -348,15 +348,6 @@ make package
 Docker 测试使用 `deluan/navidrome:0.66.0` 和 `python:3.13-alpine`，创建独立的临时音乐库、静音音轨和模拟接口。测试期间仅允许容器内回环通信，不对外开放端口，也不挂载本机音乐库。退出时自动删除测试容器和匿名卷。使用 Colima 时可运行 `DOCKER_CONTEXT=colima make test-docker`。
 
 ### 手动构建
-
-#### 使用 TinyGo（推荐）
-
-```sh
-tinygo build -opt=2 -scheduler=none -no-debug -o plugin.wasm -target wasip1 -buildmode=c-shared .
-zip -X -q - plugin.wasm manifest.json > netease-music.ndp
-```
-
-#### 使用标准 Go
 
 ```sh
 GOOS=wasip1 GOARCH=wasm go build -trimpath -buildvcs=false -buildmode=c-shared -o plugin.wasm .

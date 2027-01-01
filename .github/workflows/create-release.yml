@@ -70,12 +70,6 @@ jobs:
                   git tag "v${VERSION}"
                   git push origin main "v${VERSION}"
 
-            - name: Install TinyGo
-              run: |
-                  wget https://github.com/tinygo-org/tinygo/releases/download/v0.40.1/tinygo_0.40.1_amd64.deb
-                  sudo dpkg -i tinygo_0.40.1_amd64.deb
-                  sudo apt install -y binaryen
-
             - name: Build and package plugin
               run: make package
 
