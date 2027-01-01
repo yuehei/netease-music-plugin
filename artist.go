@@ -164,7 +164,7 @@ func resolveArtistID(artistName string) (int64, error) {
 	return entry.ArtistID, nil
 }
 
-// Match the known default across CDN nodes, directories and resize parameters.
+// Match the default avatar and cover across CDN nodes and resize parameters.
 func isPlaceholderImage(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -172,7 +172,8 @@ func isPlaceholderImage(raw string) bool {
 	}
 	host := strings.ToLower(u.Hostname())
 	return (host == "music.126.net" || strings.HasSuffix(host, ".music.126.net")) &&
-		strings.HasSuffix(u.Path, "/18686200114669622.jpg")
+		(strings.HasSuffix(u.Path, "/18686200114669622.jpg") ||
+			strings.HasSuffix(u.Path, "/5639395138885805.jpg"))
 }
 
 func artistImageURL(avatar, cover string) string {

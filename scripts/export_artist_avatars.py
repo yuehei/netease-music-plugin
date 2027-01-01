@@ -147,7 +147,7 @@ def artist_image_url(artist: dict):
         url = raw.strip()
         parts = urlsplit(url)
         netease = parts.hostname == "music.126.net" or parts.hostname.endswith(".music.126.net")
-        if netease and parts.path.endswith("/18686200114669622.jpg"):
+        if netease and parts.path.endswith(("/18686200114669622.jpg", "/5639395138885805.jpg")):
             continue
         return url
     return None

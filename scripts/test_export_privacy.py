@@ -19,6 +19,14 @@ class ExportPrivacyTest(unittest.TestCase):
         self.assertIsNone(artist_image_url({"avatar": default, "cover": default}))
         self.assertEqual(artist_image_url({"avatar": cover, "cover": default}), cover)
 
+    def test_default_cover_is_not_exported(self):
+        avatar = "https://p3.music.126.net/art/18686200114669622.jpg"
+        default = "https://p2.music.126.net/art/5639395138885805.jpg?param=300y300"
+        other = "https://images.example/5639395138885805.jpg"
+        self.assertIsNone(artist_image_url({"avatar": avatar, "cover": default}))
+        self.assertIsNone(artist_image_url({"cover": default}))
+        self.assertEqual(artist_image_url({"avatar": default, "cover": other}), other)
+
     def test_manual_and_alias_mappings_are_protected(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "kvstore.db"

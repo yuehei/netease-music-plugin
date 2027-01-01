@@ -126,6 +126,7 @@ var _ = Describe("artist matching and migration", func() {
 
 var _ = Describe("artist image selection", func() {
 	const placeholder = "https://p1.music.126.net/a/18686200114669622.jpg?param=300y300"
+	const defaultCover = "https://p4.music.126.net/art/5639395138885805.jpg?param=1500y1500"
 	const cover = "https://p2.music.126.net/art/cover.jpg"
 	It("falls back to cover only for missing, invalid or placeholder avatars", func() {
 		Expect(artistImageURL(placeholder, cover)).To(Equal(cover))
@@ -134,6 +135,13 @@ var _ = Describe("artist image selection", func() {
 		Expect(artistImageURL(cover, placeholder)).To(Equal(cover))
 		Expect(isPlaceholderImage("https://other.example/18686200114669622.jpg")).To(BeFalse())
 		Expect(isPlaceholderImage("https://notmusic.126.net/18686200114669622.jpg")).To(BeFalse())
+	})
+
+	It("rejects the default cover in either field on Netease hosts only", func() {
+		Expect(artistImageURL(placeholder, defaultCover)).To(BeEmpty())
+		Expect(artistImageURL("", defaultCover)).To(BeEmpty())
+		Expect(artistImageURL(defaultCover, cover)).To(Equal(cover))
+		Expect(isPlaceholderImage("https://other.example/5639395138885805.jpg")).To(BeFalse())
 	})
 
 	It("refreshes the old placeholder only for images and keeps the biography", func() {
@@ -164,7 +172,7 @@ var _ = Describe("artist image selection", func() {
 		host.KVStoreMock.On("Get", "page:6452").Return([]byte(nil), false, nil)
 		resp := neteaseArtistDetailResponse{Code: 200}
 		resp.Data.Artist.Avatar = placeholder
-		resp.Data.Artist.Cover = placeholder
+		resp.Data.Artist.Cover = defaultCover
 		resp.Data.Artist.BriefDesc = "bio"
 		mockHTTPJSON("/artist/detail", resp)
 		host.KVStoreMock.On("SetWithTTL", "page:6452", mustMarshal(cachedArtistPage{Biography: "bio"}), mock.Anything).Return(nil)
